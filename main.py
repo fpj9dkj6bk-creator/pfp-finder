@@ -18,6 +18,7 @@ ENGINE = "gemini" if GEMINI_KEY else "basic"
 MODEL = env("SCAN_MODEL", "claude-haiku-5-5")
 DL = os.path.join(BASE, "downloads"); os.makedirs(DL, exist_ok=True)
 UA = {"User-Agent": "Mozilla/5.0"}
+TUMBLR_BASE = env("TUMBLR_BASE", "https://api.tumblr.com")
 try: from PIL import Image   # optional: lets the scanner read GIFs and shrink big pictures
 except Exception: Image = None
 if not OWNER_KEY:
@@ -172,11 +173,97 @@ def photo_urls(po):
             ms = sorted(blk["media"], key=lambda m: m.get("width", 0)); big = ms[-1]
             out.append((big["url"], next((m["url"] for m in ms if m.get("width", 0) >= 400), big["url"]), big.get("width", 0), big.get("height", 0)))
     return out
-def posts_live(off):
-    url = "https://api.tumblr.com/v2/user/dashboard"; p = {"limit": "20", "offset": str(off), "type": "photo"}
+_tl = threading.local()
+def count_call():
+    j = getattr(_tl, "job", None)
+    if j is not None: j["calls"] = j.get("calls", 0) + 1
+def sha(x): return hashlib.sha1(x.encode()).hexdigest()[:16]
+def norm_url(url):
+    """Same picture, same key: ignores the CDN host, the size folder (s1280x1920) and the size suffix (_500)."""
+    p = urllib.parse.urlparse(url).path
+    p = re.sub(r"/s\d+x\d+/", "/", p); p = re.sub(r"_(\d{2,4}|raw)(?=\.\w+$)", "", p)
+    return re.sub(r"\.(jpe?g|png|gif|webp|pnj)$", "", p, flags=re.I)
+def tumblr_get(path, params):   # signed with your OAuth keys: your feed, who you follow, any blog
+    count_call(); url = f"{TUMBLR_BASE}/v2/{path}"; p = {k: str(v) for k, v in params.items()}
     rq = urllib.request.Request(url + "?" + urllib.parse.urlencode(p), headers={**UA, "Authorization": oauth1("GET", url, p)})
-    posts = json.load(urllib.request.urlopen(rq, timeout=30))["response"]["posts"]
-    return [(hashlib.sha1(d.encode()).hexdigest()[:16], d, {"scan": sm, "w": w, "h": h}) for po in posts for d, sm, w, h in photo_urls(po)]
+    return json.load(urllib.request.urlopen(rq, timeout=30))["response"]
+def tumblr_pub(path, params):   # public endpoints (tags) only need the consumer key
+    count_call(); url = f"{TUMBLR_BASE}/v2/{path}"; p = {k: str(v) for k, v in {**params, "api_key": TK[0]}.items()}
+    return json.load(urllib.request.urlopen(urllib.request.Request(url + "?" + urllib.parse.urlencode(p), headers=UA), timeout=30))["response"]
+def list_following():
+    names, off = [], 0
+    while off < 3000:
+        bl = tumblr_get("user/following", {"limit": 20, "offset": off}).get("blogs", [])
+        names += [b["name"] for b in bl]
+        if len(bl) < 20: break
+        off += 20
+    return names
+def items_from_posts(posts, lane):
+    out = []
+    for po in posts:
+        pid = str(po.get("id_string") or po.get("id")); root = str(po.get("reblogged_root_id") or pid)
+        for i, (full, small, w, h) in enumerate(photo_urls(po)):
+            out.append((sha(norm_url(full)), full, {"scan": small, "w": w, "h": h, "pid": pid, "root": root, "blog": po.get("blog_name", ""), "lane": lane,
+                                                    "rk": "r" + sha(f"{root}:{i}"), "old": sha(full)}))
+    return out
+def sources(u, cur, j):
+    """Yields (lane, items) one Tumblr page at a time and remembers where it stopped in `cur`:
+       1. newest posts of your feed until it reaches posts it already walked past
+       2. the archives of every blog you follow, page by page (offset cursor per blog)
+       3. optional discovery tags, paged backwards in time (before cursor)"""
+    top, first, off = cur.get("dash_top", 0), None, 0
+    while off < 260:
+        try: posts = tumblr_get("user/dashboard", {"limit": 20, "offset": off, "type": "photo", "reblog_info": "true"}).get("posts", [])
+        except urllib.error.HTTPError as e:
+            if off and e.code == 400: j["log"].append(f"feed: Tumblr ends the feed at offset {off}"); break
+            raise
+        if not posts: j["log"].append(f"feed: end of the feed window at offset {off}"); break
+        if first is None: first = int(posts[0]["id"])
+        fresh = [p for p in posts if int(p["id"]) > top]
+        j["log"].append(f"feed page {off // 20 + 1}: {len(posts)} posts, {len(fresh)} newer than the last completed walk")
+        if fresh: yield "feed", items_from_posts(fresh, "feed")
+        if len(fresh) < len(posts): break
+        off += 20
+    if first: cur["dash_top"] = max(top, first)      # only reached when the walk finished: an interrupted walk resumes next time
+    def blog_lane():
+        names = cur.get("blogs")
+        if not names or time.time() - cur.get("blogs_t", 0) > 86400:
+            try: names = list_following(); cur["blogs"], cur["blogs_t"] = names, time.time(); j["log"].append(f"following {len(names)} blogs")
+            except urllib.error.HTTPError as e:
+                if e.code == 429: raise
+                names = names or []
+        boff = cur.setdefault("boff", {}); bend = set(cur.get("bend", [])); tries = streak = 0
+        while names and len(bend) < len(names) and tries < 300:
+            name = names[cur.get("bi", 0) % len(names)]; tries += 1
+            if name in bend: cur["bi"] = cur.get("bi", 0) + 1; continue
+            try: posts = tumblr_get(f"blog/{name}.tumblr.com/posts/photo", {"limit": 20, "offset": boff.get(name, 0), "reblog_info": "true"}).get("posts", [])
+            except urllib.error.HTTPError as e:
+                if e.code == 429: raise
+                posts = []
+            if not posts: bend.add(name); cur["bend"] = sorted(bend); cur["bi"] = cur.get("bi", 0) + 1; streak = 0; continue
+            j["log"].append(f"blog {name}: posts {boff.get(name, 0)}-{boff.get(name, 0) + len(posts)}"); boff[name] = boff.get(name, 0) + len(posts)
+            j["last_new"] = None; yield "blogs", items_from_posts(posts, "blogs")
+            if j.get("last_new") == 0 and streak < 3: streak += 1      # nothing new on that page: dig deeper in the same blog
+            else: streak = 0; cur["bi"] = cur.get("bi", 0) + 1
+    def tag_lane():
+        tg = kget("_cfg", "tags", []); tcur = cur.setdefault("tags", {}); ended = set()
+        while tg and len(ended) < len(tg):
+            for t in tg:
+                if t in ended: continue
+                before = tcur.get(t) or int(time.time())
+                try: posts = tumblr_pub("tagged", {"tag": t, "limit": 20, "before": before})
+                except urllib.error.HTTPError as e:
+                    if e.code == 429: raise
+                    posts = []
+                ts = [p["timestamp"] for p in posts if "timestamp" in p]
+                if not ts or min(ts) >= before: ended.add(t); continue
+                tcur[t] = min(ts); j["log"].append(f"tag {t}: {len(posts)} posts before {before}")
+                yield "tags", items_from_posts([p for p in posts if p.get("type") == "photo"], "tags")
+    lanes = [blog_lane()] + ([tag_lane()] if kget("_cfg", "tags", []) else [])
+    while lanes:
+        for ln in list(lanes):
+            try: yield next(ln)
+            except StopIteration: lanes.remove(ln)
 def demo_posts(u):
     old = q("select fp from seen where u=? limit 300", u); out = []
     for _ in range(12):
@@ -224,7 +311,7 @@ def classify_demo(url):
     _, sd, c, t, cf = url.split(":"); sd = int(sd)
     v = "object" if c == "other" else "text" if sd % 20 == 0 else "polished" if sd % 9 == 0 else "keep"
     return finish(c, int(cf), [x for x in t.split(",") if x], "demo image", 30 + sd % 66, False, v)
-GEM = "https://generativelanguage.googleapis.com/v1beta/"
+GEM = env("GEMINI_BASE", "https://generativelanguage.googleapis.com") + "/v1beta/"
 _model = None
 def gem_model():
     global _model
@@ -238,6 +325,8 @@ def gem_model():
         _model = max(ok, key=score); print("Gemini model:", _model)
     return _model
 class Blocked(Exception): pass
+class DailyLimit(Exception): pass
+_daily = [0]
 def gem_call(parts):
     global _model
     body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0, "responseMimeType": "application/json", "maxOutputTokens": 4000},
@@ -247,7 +336,11 @@ def gem_call(parts):
         rq = urllib.request.Request(GEM + f"models/{gem_model()}:generateContent", json.dumps(body).encode(), {"x-goog-api-key": GEMINI_KEY, "content-type": "application/json"})
         try: out = json.load(urllib.request.urlopen(rq, timeout=90)); break
         except urllib.error.HTTPError as e:
-            if e.code == 429 and attempt < 3: time.sleep(8 * (attempt + 1)); continue
+            if e.code == 429:
+                try: txt = (e.read() or b"").decode("utf8", "ignore").lower().replace(" ", "")
+                except Exception: txt = ""
+                if "perday" in txt: raise DailyLimit()
+                if attempt < 3: time.sleep(8 * (attempt + 1)); continue
             if e.code == 404 and not GEMINI_MODEL and attempt < 3: _model = None; continue
             raise
     c = (out.get("candidates") or [{}])[0]
@@ -262,11 +355,22 @@ def prep(d):   # shrink to 512px JPEG (a GIF becomes its first frame). Needs Pil
             return b.getvalue(), "image/jpeg"
         except Exception: pass
     return d, mime_of(d)
+def dhash(d):
+    """64-bit fingerprint of the picture itself. The same image re-uploaded or resized has almost the same hash."""
+    if not Image: return None
+    try:
+        px = Image.open(io.BytesIO(d)).convert("L").resize((9, 8)).tobytes(); b = 0
+        for y in range(8):
+            for x in range(8): b = (b << 1) | (px[y * 9 + x] > px[y * 9 + x + 1])
+        return b
+    except Exception: return None
 def fetch_img(x):
-    try: return x[0], prep(urllib.request.urlopen(urllib.request.Request(x[1], headers=UA), timeout=30).read(8_000_000))
-    except Exception: return x[0], None
-def gem_group(items):   # one request for up to GROUP images
-    with ThreadPoolExecutor(8) as ex: got = [g for g in ex.map(fetch_img, items) if g[1] and g[1][1] != "image/gif"]
+    try:
+        raw = urllib.request.urlopen(urllib.request.Request(x[1], headers=UA), timeout=30).read(8_000_000)
+        return x[0], prep(raw), dhash(raw)
+    except Exception: return x[0], None, None
+def gem_group(items):   # items: [(fp, (bytes, mime))], one request for up to GROUP images
+    got = [g for g in items if g[1][1] != "image/gif"]
     if not got: return {}
     parts = [{"text": prompt(len(got))}]
     for k, (fp, (d, mt)) in enumerate(got, 1): parts += [{"text": f"Image {k}:"}, {"inline_data": {"mime_type": mt, "data": base64.b64encode(d).decode()}}]
@@ -282,86 +386,121 @@ def gem_safe(items):
     except Blocked:   # Google refused: split to find the culprit; a refused single image is skipped
         if len(items) == 1: return {items[0][0]: {"skip": True}}
         mid = len(items) // 2; return {**gem_safe(items[:mid]), **gem_safe(items[mid:])}
+    except DailyLimit: _daily[0] = time.time(); return {}
     except Exception as e: print("Google request failed:", e); return {}
-def classify_chunk(chunk, metas):   # only pictures that were really checked get a result
-    res, live = {}, []
+def classify_chunk(chunk, metas, hashes, blocker):
+    """-> (results by id, picture hashes by id, ids that are look-alikes of pictures already seen)"""
+    res, hv, like, live = {}, {}, set(), []
     for fp, url in chunk:
         if url.startswith("demo:"): res[fp] = classify_demo(url)
         else: live.append((fp, metas.get(fp, {}).get("scan") or url))
-    if live and GEMINI_KEY:
-        with ThreadPoolExecutor(3) as ex:
-            for r in ex.map(gem_safe, [live[i:i + GROUP] for i in range(0, len(live), GROUP)]): res.update(r)
-    return res
+    if live:
+        with ThreadPoolExecutor(8) as ex: got = list(ex.map(fetch_img, live))
+        ready = []
+        for fp, pk, h in got:
+            if pk is None: continue                       # could not download: not checked, so it is not marked as seen
+            if h is not None:
+                hv[fp] = h
+                if blocker and any(bin(h ^ x).count("1") <= 4 for x in hashes): like.add(fp); continue
+                hashes.append(h)
+            ready.append((fp, pk))
+        if ready and GEMINI_KEY:
+            with ThreadPoolExecutor(3) as ex:
+                for r_ in ex.map(gem_safe, [ready[i:i + GROUP] for i in range(0, len(ready), GROUP)]): res.update(r_)
+    return res, hv, like
 
-# ---------- scan job: keep looking until it has the wanted number of good images ----------
+# ---------- scan job: keep reading Tumblr (new posts first, then deeper) until it has enough good images ----------
 jobs = {}
 WHYS = ("offstyle", "object", "text", "polished", "safety")
 def is_gif(url): return url.lower().split("?")[0].endswith(".gif") or (url.startswith("demo:") and int(url.split(":")[1]) % 7 == 0)
+def demo_sources(u, j):
+    for _ in range(60):
+        yield "feed", [(fp, url, {"rk": "r" + fp, "old": fp, "lane": "feed", "pid": "demo", "root": "demo", "blog": "demo"}) for fp, url in demo_posts(u)]
 def scan_start(h, s, b, qs):
     u = s["u"]; n = min(100, max(10, int(b.get("n") or 100))); blocker = bool(b.get("blocker", True))
     if LIVE and not GEMINI_KEY: raise ValueError("Add your free Google key (GEMINI_API_KEY) in Render to turn on scanning.")
     if jobs.get(u, {}).get("state") == "running": raise ValueError("A scan is already running.")
     seen_merge(u, b.get("seen") or [])   # the browser re-sends what it remembers, so a wiped server still knows
-    jobs[u] = {"state": "running", "total": n, "done": 0, "scanned": 0, "failed": 0, "by": {k: 0 for k in WHYS}, "rejected": [], "items": [], "marked": [], "dupes": 0, "error": "", "note": ""}
+    cc = b.get("cursor")
+    if isinstance(cc, dict) and not kget(u, "cur") and len(json.dumps(cc)) < 60000: kset(u, "cur", cc)   # ...and where it stopped reading Tumblr
+    jobs[u] = {"state": "running", "total": n, "done": 0, "scanned": 0, "failed": 0, "like": 0, "pages": 0, "by": {k: 0 for k in WHYS}, "rejected": [], "items": [],
+               "marked": [], "dupes": 0, "error": "", "note": "", "src": {}, "log": [], "trace": [], "last_new": None}
     threading.Thread(target=scan_run, args=(u, n, blocker), daemon=True).start(); return {"ok": True}
 def scan_run(u, n, blocker):
-    j = jobs[u]; fit_min = num(kget("_cfg", "fit", 50), 50); metas, got, page = {}, set(), 0
+    j = jobs[u]; fit_min = num(kget("_cfg", "fit", 50), 50); metas, got, t0 = {}, set(), time.time()
+    seen_set = {r["fp"] for r in q("select fp from seen where u=?", u)}
+    hashes = [int(k[1:], 16) for k in seen_set if len(k) == 17 and k[0] == "h"] if Image else []
+    cur = kget(u, "cur", {}); err = None; broke = False; _tl.job = j
+    def trace(meta, fp, status):
+        if len(j["trace"]) < 600: j["trace"].append([meta.get("lane", ""), meta.get("pid", ""), meta.get("root", ""), meta.get("blog", ""), fp[:8], status])
+    def mark(fp, meta, hv=None):
+        for k in (fp, meta.get("rk"), ("h%016x" % hv) if hv is not None else None):
+            if k and k not in seen_set: seen_set.add(k); run("insert or ignore into seen values(?,?)", u, k); j["marked"].append(k)
     try:
-        while j["done"] < n and j["scanned"] + j["failed"] < 2 * n and page < 13:
-            raw = posts_live(page * 20) if LIVE else demo_posts(u); page += 1
-            if not raw: break
+        for lane, items in (sources(u, cur, j) if LIVE else demo_sources(u, j)):
+            j["pages"] += 1; st = j["src"].setdefault(lane, {"pages": 0, "photos": 0, "new": 0, "kept": 0}); st["pages"] += 1; st["photos"] += len(items)
             chunk = []
-            for it in raw:
-                fp, url = it[0], it[1]
+            for fp, url, meta in items:
                 if is_gif(url) and not Image and not url.startswith("demo:"): continue   # reading a GIF needs Pillow
-                if fp in got or (blocker and q("select 1 from seen where u=? and fp=?", u, fp)): j["dupes"] += 1; continue
-                got.add(fp); chunk.append((fp, url)); metas[fp] = it[2] if len(it) > 2 else {}
+                if (blocker and (fp in seen_set or meta["rk"] in seen_set or meta["old"] in seen_set)) or fp in got or meta["rk"] in got:
+                    j["dupes"] += 1; trace(meta, fp, "seen"); continue
+                got.add(fp); got.add(meta["rk"]); chunk.append((fp, url)); metas[fp] = meta
             chunk = chunk[:max(0, 2 * n - j["scanned"] - j["failed"])]
-            if not chunk: continue
-            res = classify_chunk(chunk, metas)
-            for fp, url in chunk:
-                r = res.get(fp)
-                if r is None: j["failed"] += 1; continue          # not checked: leave unseen so a later refresh retries it
-                run("insert or ignore into seen values(?,?)", u, fp); run("insert or replace into imgs values(?,?)", fp, url); j["scanned"] += 1; j["marked"].append(fp)
-                if r.get("skip") or r.get("minor"): j["by"]["safety"] += 1; continue
-                why = r["verdict"] if r["verdict"] != "keep" else ("offstyle" if r["fit"] is not None and r["fit"] < fit_min else None)
-                if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); continue
-                for k in ("verdict", "minor"): r.pop(k, None)
-                r.update(id=fp, gif=is_gif(url)); j["items"].append(r); j["done"] += 1
-            if j["failed"] >= 16 and j["failed"] > j["scanned"]:
-                j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; break
-        if j["done"] < n and not j["note"] and j["dupes"]:
-            j["note"] = f"Only {j['done']} new pictures were available. The rest of your latest posts were already shown to you."
-        c = {k: sum(i["cat"] == k for i in j["items"]) for k in ("male", "female", "anime", "uncertain", "other")}
-        tc = {t: sum(t in i["tags"] for i in j["items"]) for t in ("blood", "low quality")}
-        j["rejected"] = j["rejected"][:120]
-        kset(u, "scan", {k: j[k] for k in ("items", "dupes", "by", "rejected", "scanned", "failed", "note")})
-        ev(u, "find", f"scanned {j['scanned']}, kept {j['done']}, filtered {sum(j['by'].values())}", counts=c, tagc=tc, dupes=j["dupes"], by=j["by"])
-        run("update users set gens=gens+1,seen=? where name=?", now(), u); j["state"] = "done"
+            st["new"] += len(chunk); j["last_new"] = len(chunk)
+            if chunk:
+                res, hv, like = classify_chunk(chunk, metas, hashes, blocker)
+                for fp, url in chunk:
+                    meta = metas[fp]
+                    if fp in like: mark(fp, meta); j["like"] += 1; trace(meta, fp, "lookalike"); continue
+                    r = res.get(fp)
+                    if r is None: j["failed"] += 1; trace(meta, fp, "unchecked"); continue   # left unseen so a later scan retries it
+                    mark(fp, meta, hv.get(fp)); run("insert or replace into imgs values(?,?)", fp, url); j["scanned"] += 1
+                    if r.get("skip") or r.get("minor"): j["by"]["safety"] += 1; trace(meta, fp, "safety"); continue
+                    why = r["verdict"] if r["verdict"] != "keep" else ("offstyle" if r["fit"] is not None and r["fit"] < fit_min else None)
+                    if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); trace(meta, fp, "filtered:" + why); continue
+                    for k in ("verdict", "minor"): r.pop(k, None)
+                    r.update(id=fp, gif=is_gif(url), pid=meta.get("pid", ""), blog=meta.get("blog", "")); j["items"].append(r); j["done"] += 1; st["kept"] += 1; trace(meta, fp, "kept")
+            if _daily[0] > t0: j["note"] = "Google's daily free limit is used up. Try again tomorrow."; broke = True; break
+            if j["failed"] >= 16 and j["failed"] > j["scanned"]: j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; broke = True; break
+            if j["done"] >= n or j["scanned"] + j["failed"] >= 2 * n or j["pages"] >= 60: broke = True; break
     except urllib.error.HTTPError as e:
-        j["state"] = "error"
-        j["error"] = ("Tumblr said no. Check the four Tumblr keys in Render." if e.code in (401, 403) else
-                      "Tumblr rate limit. Wait a few minutes." if e.code == 429 else f"Couldn't read your feed (error {e.code}).")
-    except urllib.error.URLError: j["state"] = "error"; j["error"] = "Couldn't reach your feed. Check the keys and try again."
-    except Exception: traceback.print_exc(); j["state"] = "error"; j["error"] = "The scan failed. Try again."
+        err = ("Tumblr said no. Check the four Tumblr keys in Render." if e.code in (401, 403) else
+               "Tumblr rate limit reached. Try again in a few minutes." if e.code == 429 else f"Couldn't read your feed (error {e.code}).")
+    except urllib.error.URLError: err = "Couldn't reach your feed. Check the keys and try again."
+    except Exception: traceback.print_exc(); err = "The scan failed. Try again."
+    finally: kset(u, "cur", cur)
+    if err and not (j["scanned"] or j["dupes"] or j["done"]): j["state"] = "error"; j["error"] = err; return
+    if err: j["note"] = (j["note"] + " " if j["note"] else "") + err + " Showing what was found."
+    if j["done"] < n and not j["note"]:
+        photos = sum(x["photos"] for x in j["src"].values())
+        j["note"] = (f"Tumblr has nothing more for you right now: {j.get("calls", 0)} Tumblr requests, {photos} pictures checked, {j['dupes']} already seen, {j['like']} look-alikes. Only {j['done']} new keepers were found."
+                     if not broke else f"Stopped after {j['pages']} Tumblr pages. Only {j['done']} new keepers were found; scan again to keep going.")
+    c = {k: sum(i["cat"] == k for i in j["items"]) for k in ("male", "female", "anime", "uncertain", "other")}
+    tc = {t: sum(t in i["tags"] for i in j["items"]) for t in ("blood", "low quality")}
+    j["rejected"] = j["rejected"][:120]
+    kset(u, "scan", {k: j[k] for k in ("items", "dupes", "by", "rejected", "scanned", "failed", "note", "like", "src")})
+    tr = kget(u, "traces", []); tr.append({"t": now(), "n": n, "kept": j["done"], "scanned": j["scanned"], "dupes": j["dupes"], "like": j["like"], "pages": j["pages"], "calls": j.get("calls", 0),
+                                         "src": j["src"], "log": j["log"][-60:], "note": j["note"], "items": j["trace"]}); kset(u, "traces", tr[-6:])
+    ev(u, "find", f"scanned {j['scanned']}, kept {j['done']}, filtered {sum(j['by'].values())}", counts=c, tagc=tc, dupes=j["dupes"], by=j["by"])
+    run("update users set gens=gens+1,seen=? where name=?", now(), u); j["state"] = "done"
 def scan_status(h, s, b, qs):
     u = s["u"]; j = jobs.get(u) or kget(u, "scan"); seen = q("select count(*) c from seen where u=?", u)[0]["c"]
     if j is None: j = {"state": "idle", "items": []}
     items = list(j["items"])
     d = {"state": j.get("state", "done"), "total": j.get("total", len(items)), "done": j.get("done", len(items)), "items": items, "dupes": j.get("dupes", 0),
-         "by": dict(j.get("by", {})), "rejected": list(j.get("rejected", []))[:120], "scanned": j.get("scanned", len(items)), "failed": j.get("failed", 0),
-         "note": j.get("note", ""), "error": j.get("error", "")}
+         "like": j.get("like", 0), "calls": j.get("calls", 0), "by": dict(j.get("by", {})), "rejected": list(j.get("rejected", []))[:120], "scanned": j.get("scanned", len(items)),
+         "failed": j.get("failed", 0), "src": j.get("src", {}), "note": j.get("note", ""), "error": j.get("error", "")}
     d["seen"] = seen; d["engine"] = ENGINE if LIVE else "demo"
-    if jobs.get(u) and d["state"] == "done": d["marked"] = list(jobs[u].get("marked", []))
+    if jobs.get(u) and d["state"] == "done": d["marked"] = list(jobs[u].get("marked", [])); d["cursor"] = kget(u, "cur", {})
     return d
 def seen_merge(u, ids):
-    rows = [(u, x) for x in list(ids)[:5000] if isinstance(x, str) and re.fullmatch(r"[0-9a-zA-Z]{8,20}", x)]
+    rows = [(u, x) for x in list(ids)[-20000:] if isinstance(x, str) and re.fullmatch(r"[0-9a-zA-Z]{8,20}", x)]
     if rows:
         with _lock: db.executemany("insert or ignore into seen values(?,?)", rows)
         _dirty[0] = time.time()
     return q("select count(*) c from seen where u=?", u)[0]["c"]
 def seen_sync(h, s, b, qs): return {"seen": seen_merge(s["u"], b.get("seen") or [])}
-def clear_seen(h, s, b, qs): run("delete from seen where u=?", s["u"]); return {"seen": 0}
+def clear_seen(h, s, b, qs): run("delete from seen where u=?", s["u"]); run("delete from kv where u=? and k=?", s["u"], "cur"); return {"seen": 0}
 def demo_svg(seed, cat, blood):
     r = random.Random(seed); hu = [350, 200, 280, 20, 160][seed % 5]; fig = ""
     if cat == "other":
@@ -448,8 +587,27 @@ def adm_seed(h, s, b, qs):
             "TEST-" + secrets.token_hex(3).upper(), now() - random.randrange(1, 60) * 86400000, now() - random.randrange(1, 70) * 3600000,
             random.randrange(0, 120), "banned" if i == 4 else "active", now(), None)
     return {"ok": True}
-def adm_rules(h, s, b, qs): return {"rules": kget("_cfg", "rules", ""), "fit": kget("_cfg", "fit", 50)}
-def adm_rules_put(h, s, b, qs): kset("_cfg", "rules", str(b.get("rules", ""))[:1500]); kset("_cfg", "fit", min(100, max(0, num(b.get("fit"), 50)))); return {"ok": True}
+def adm_rules(h, s, b, qs): return {"rules": kget("_cfg", "rules", ""), "fit": kget("_cfg", "fit", 50), "tags": ", ".join(kget("_cfg", "tags", []))}
+def adm_rules_put(h, s, b, qs): kset("_cfg", "rules", str(b.get("rules", ""))[:1500]); kset("_cfg", "fit", min(100, max(0, num(b.get("fit"), 50)))); kset("_cfg", "tags", [t.strip().lower().lstrip("#") for t in str(b.get("tags", "")).split(",") if t.strip()][:10]); return {"ok": True}
+def adm_trace(h, s, b, qs):
+    u = qs.get("u", ["owner"])[0]; return {"scans": kget(u, "traces", []), "cursor": kget(u, "cur", {})}
+def adm_probe(h, s, b, qs):   # asks the real Tumblr API what it will give us, and shows the raw numbers
+    if not LIVE: raise ValueError("The Tumblr secrets are not set, so this runs in demo mode.")
+    out = {"dashboard_by_offset": {}}
+    for off in (0, 100, 200, 240, 260, 300):
+        try:
+            ps = tumblr_get("user/dashboard", {"limit": 20, "offset": off, "type": "photo", "reblog_info": "true"}).get("posts", [])
+            out["dashboard_by_offset"][off] = {"posts": len(ps), "newest_id": ps[0]["id"] if ps else None, "oldest_id": ps[-1]["id"] if ps else None}
+        except urllib.error.HTTPError as e: out["dashboard_by_offset"][off] = f"error {e.code}"
+    try:
+        fl = tumblr_get("user/following", {"limit": 20}); out["following_total"] = fl.get("total_blogs"); bl = [x["name"] for x in fl.get("blogs", [])]
+        if bl:
+            out["sample_blog"] = bl[0]; out["sample_blog_archive"] = {}
+            for off in (0, 60, 200):
+                ps = tumblr_get(f"blog/{bl[0]}.tumblr.com/posts/photo", {"limit": 20, "offset": off}).get("posts", [])
+                out["sample_blog_archive"][off] = {"posts": len(ps), "ids": [p["id"] for p in ps[:3]]}
+    except urllib.error.HTTPError as e: out["following_error"] = f"error {e.code}"
+    return out
 def adm_keys(h, s, b, qs): return {"keys": [{"key": k["code"], "dur": k["dur"], "off": bool(k["revoked"]), "used": k["used"]} for k in q("select * from keys order by made desc")]}
 def adm_newkey(h, s, b, qs):
     dur = b.get("dur") if b.get("dur") in DAYS else "30 days"; c = "-".join("".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=4)) for _ in range(3))
@@ -460,7 +618,7 @@ ROUTES = {("GET", "/api/me"): me, ("POST", "/api/signup"): signup, ("POST", "/ap
           ("POST", "/api/logout"): logout, ("POST", "/api/scan"): scan_start, ("GET", "/api/scan"): scan_status, ("POST", "/api/clear-seen"): clear_seen, ("POST", "/api/seen"): seen_sync,
           ("GET", "/api/state"): state_get, ("PUT", "/api/state"): state_put, ("POST", "/api/event"): event, ("POST", "/api/dl"): dl,
           ("GET", "/api/admin/overview"): adm_overview, ("POST", "/api/admin/user"): adm_user, ("POST", "/api/admin/seed"): adm_seed,
-          ("GET", "/api/admin/keys"): adm_keys, ("GET", "/api/admin/rules"): adm_rules, ("PUT", "/api/admin/rules"): adm_rules_put, ("POST", "/api/admin/newkey"): adm_newkey, ("POST", "/api/admin/keytoggle"): adm_keytoggle}
+          ("GET", "/api/admin/keys"): adm_keys, ("GET", "/api/admin/trace"): adm_trace, ("POST", "/api/admin/probe"): adm_probe, ("GET", "/api/admin/rules"): adm_rules, ("PUT", "/api/admin/rules"): adm_rules_put, ("POST", "/api/admin/newkey"): adm_newkey, ("POST", "/api/admin/keytoggle"): adm_keytoggle}
 PUBLIC = {"me", "signup", "login", "owner", "logout"}
 
 class H(BaseHTTPRequestHandler):
@@ -488,7 +646,7 @@ class H(BaseHTTPRequestHandler):
                 o = self.headers.get("Origin")
                 if o and urllib.parse.urlparse(o).netloc != self.headers.get("Host"): return self.err(403, "Blocked")
                 n = int(self.headers.get("Content-Length") or 0)
-                if n > 300000: return self.err(413, "Too big")
+                if n > 2000000: return self.err(413, "Too big")
                 body = json.loads(self.rfile.read(n) or b"{}")
             s = get_sess(self)
             if m == "GET" and p.startswith("/api/img/"): return self.img(s, p[9:])
