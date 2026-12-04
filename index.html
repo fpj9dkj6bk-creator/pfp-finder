@@ -173,6 +173,14 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
 .ev small{margin-left:auto;white-space:nowrap;color:var(--mute)}
 .dt{width:8px;height:8px;border-radius:50%;background:var(--accent);margin-top:7px;flex:none}
 @media(max-width:819px){nav button{font-size:10px}.ud,.urow .hd{padding-left:0}}
+.rep{border:1px solid var(--line);border-radius:var(--r);padding:10px 14px;margin:0 0 14px;background:var(--panel);font-size:14px}
+.rep summary{cursor:pointer;color:var(--mute)}.rep summary b{color:var(--text)}
+.repb{margin:10px 0;color:var(--mute);font-size:13px}
+.repg{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}@media(min-width:700px){.repg{grid-template-columns:repeat(8,1fr)}}
+.repg div{position:relative;aspect-ratio:4/5;border-radius:6px;overflow:hidden;background:var(--raise)}
+.repg img{width:100%;height:100%;object-fit:cover;opacity:.5;filter:grayscale(1)}
+.repg span{position:absolute;left:4px;bottom:4px;font-size:10px;background:rgba(0,0,0,.7);color:#fff;padding:1px 6px;border-radius:99px}
+.gtag{position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.7);color:#fff;font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
@@ -182,6 +190,7 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
   <div class="gbox">
     <div class="logo" data-init>M</div>
     <h1 data-brand>Morgue Feed</h1>
+    <p class="sub" id="demoNote" hidden style="margin:0 auto 16px;font-size:13px">Demo mode: this page simulates the server. Owner key: DEMO-OWNER. Any account in the owner panel logs in with password test1234. It resets when you reload.</p>
     <div id="g1">
       <div class="card terms" style="text-align:left"><h2>Before you start</h2><ul>
         <li>Discord bans accounts that post blood or gore. If you share these images there, any ban is on you. We aren’t affiliated with Discord and aren’t responsible for it.</li>
@@ -216,12 +225,14 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
 <main>
 <section class="view on" id="feed">
   <h1>Feed</h1>
-  <p class="sub">Scan your feed once. The AI sorts every image into categories, then tap a category to see what it found.</p>
-  <div class="lbl" style="margin-top:0">Images per scan</div>
-  <div class="chips" id="nsel"><button class="chip" aria-pressed="false">10</button><button class="chip" aria-pressed="false">15</button><button class="chip" aria-pressed="false">20</button><button class="chip" aria-pressed="true">25</button></div>
+  <p class="sub">Each refresh finds up to 100 pictures in your style. The AI filters out the rest and sorts the keepers into categories.</p>
+  <div class="lbl" style="margin-top:0">Good images per refresh</div>
+  <div class="chips" id="nsel"><button class="chip" aria-pressed="false">25</button><button class="chip" aria-pressed="false">50</button><button class="chip" aria-pressed="true">100</button></div>
   <div class="bar"><button class="btn main" id="find">Scan feed</button><span class="pill"><i class="dot"></i>2 sources</span></div>
   <div class="scan" id="scan"><div class="prog"><i id="sp"></i></div></div>
   <p class="empty" id="st">Tap Scan feed to start.</p>
+  <p class="empty" id="eng"></p>
+  <details class="rep" id="rep" hidden><summary id="repS"></summary><div class="repb" id="repB"></div><div class="repg" id="repG"></div></details>
   <div class="seg" id="seg" role="radiogroup" aria-label="Category">
     <button role="radio" aria-checked="false" data-c="male">Male<b id="n_male">0</b></button>
     <button role="radio" aria-checked="false" data-c="female">Female<b id="n_female">0</b></button>
@@ -332,6 +343,10 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
       <div class="set"><div>Source 2<small>Posts and clips</small></div><span class="pill" style="margin:0"><i class="dot"></i>Connected</span></div>
       <div class="set"><div>Add a source<small>More coming soon</small></div><button class="btn" disabled>Add</button></div>
     </div>
+    <div class="card owner"><h2>AI rules</h2><p class="empty" style="min-height:0">Tell the scanner what to do in plain words. It reads this on every scan.</p>
+      <textarea class="in" id="rules" rows="5" maxlength="1500" placeholder="Example: gas masks, latex hoods and covered faces go in Uncertain. Cartoon mascots count as anime / cartoon. Short hair plus a cigarette leans male."></textarea>
+      <div class="lbl">Style strictness: <b id="fitv">50</b> (0 keeps everything, 100 is strictest)</div><input type="range" id="fit" min="0" max="100" value="50" style="margin-bottom:10px">
+      <button class="btn main full" id="saveRules">Save rules</button></div>
     <div class="card"><h2>Duplicates</h2>
       <div class="set"><div>Duplicate blocker<small>Skips any image you’ve already seen</small></div><button class="sw" id="dsw" aria-pressed="true" aria-label="Duplicate blocker"></button></div>
       <div class="set"><div>Remembered images<small id="seenN2">0 images</small></div><button class="btn" id="clrseen">Clear history</button></div></div>
@@ -378,20 +393,85 @@ $('#gsw').onclick=()=>{T.grain=!T.grain;theme();save()};
 $('#nm').oninput=e=>{T.name=e.target.value||'Morgue Feed';theme();save()};
 theme();
 
+/* demo server: runs inside the page when no real server is found */
+const DM={users:[],events:[],keys:[{key:'DEMO-7K2P-9QXM',dur:'30 days',off:false,used:null}],folders:[],scan:null,seen:new Set(),svg:{},sess:null,job:null};
+const imgUrl=id=>DM.svg[id]?'data:image/svg+xml;utf8,'+encodeURIComponent(DM.svg[id]):'/api/img/'+id;
+const mev=(u,type,msg,meta)=>DM.events.unshift({t:Date.now(),u,type,msg,...(meta||{})});
+function dsvg(seed,cat,blood){const r=rng(seed),hu=[350,200,280,20,160][seed%5];let f='';
+  if(cat==='other')f=[[30,170],[92,140],[160,190]].map(([x,y])=>`<path d="M${x} 300V${y}q0-26 22-26t22 26V300z"/>`).join('');
+  else{f='<ellipse cx="120" cy="126" rx="36" ry="39"/><ellipse cx="120" cy="306" rx="82" ry="84"/>';
+    if(cat==='female')f+='<rect x="74" y="90" width="92" height="114"/>';
+    if(cat==='male')f+='<rect x="89" y="81" width="62" height="14"/><rect x="125" y="150" width="34" height="4" fill="#ece8e0"/>';
+    if(cat==='anime')f+='<circle cx="104" cy="130" r="11" fill="#ece8e0"/><circle cx="136" cy="130" r="11" fill="#ece8e0"/><circle cx="104" cy="132" r="5" fill="#08060a"/><circle cx="136" cy="132" r="5" fill="#08060a"/>';
+    if(blood)f+=`<path d="M${96+r()*48|0} 150 Q150 180 ${108+r()*60|0} 240" stroke="#aa1428" stroke-width="8" stroke-linecap="round" fill="none"/>`}
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 300"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hu},30%,8%)"/><stop offset="1" stop-color="hsl(${hu+30},40%,22%)"/></linearGradient></defs><rect width="240" height="300" fill="url(#g)"/><g fill="#08060a" fill-opacity=".88">${f}</g></svg>`}
+(function(){const r=rng(5),N=['gravewalker','moth.exe','paleroom','static_saint','lowbattery','velvet.rot','cellar_door','nullwave','ghostcam','dust.angel'],R=['192.0.2','198.51.100','203.0.113'],now=Date.now();
+  N.forEach((n,i)=>DM.users.push({name:n,email:n.replace(/[^a-z0-9]/g,'')+'@example.com',ip:R[i%3]+'.'+(10+(r()*200|0)),pw:'test1234',hash:'mock$'+(r()*1e6|0).toString(36)+'$'+(r()*4e9|0).toString(16),plan:['7 days','30 days','Lifetime'][i%3],key:'TEST-'+(r()*1e5|0).toString(36).toUpperCase(),joined:now-(r()*60+3)*864e5,seen:now-r()*3*864e5,gens:r()*120|0,status:i===4?'banned':'active'}));
+  for(let i=0;i<30;i++){const u=N[r()*10|0],k=r(),t=now-i*40*6e4,c={};['male','female','anime','uncertain','other'].forEach(x=>c[x]=r()*8|0);
+    DM.events.push(k<.6?{t,u,type:'find',msg:'scanned 25 images',counts:c,tagc:{blood:r()*8|0,'low quality':r()*12|0},dupes:r()*5|0}:k<.8?{t,u,type:'save',n:1+(r()*6|0),msg:'saved to Favorites / General'}:k<.9?{t,u,type:'download',msg:'video download from a pasted link'}:{t,u,type:'crop',msg:'cropped to Banner 3:1'})}})();
+function mScan(n,blocker,b0){b0=b0||{};
+  n=Math.min(100,Math.max(10,n));(b0.seen||[]).forEach(x=>DM.seen.add(x));if(DM.job&&DM.job.state==='running')throw new Error('A scan is already running.');
+  const j=DM.job={state:'running',total:n,done:0,items:[],dupes:0,error:'',by:{offstyle:0,object:0,text:0,polished:0,safety:1},rejected:[],marked:[],note:'',scanned:0},cs=['male','female','anime','other'],w=[.34,.3,.2,.16],cf=[95,91,88,84,78,52,44],list=[];
+  while(list.length<n){if(blocker&&DM.seen.size&&Math.random()<.12){j.dupes++;continue}
+    let x=Math.random(),c=cs[3],a=0;for(let i=0;i<4;i++){a+=w[i];if(x<a){c=cs[i];break}}
+    const conf=cf[Math.random()*7|0],tags=[];if(Math.random()<.35)tags.push('blood');if(Math.random()<.55)tags.push('low quality');
+    const id='d'+Math.random().toString(36).slice(2,12);DM.seen.add(id);DM.svg[id]=dsvg(Math.random()*1e6|0,c,tags.includes('blood'));
+    list.push({id,gif:Math.random()<.15,guess:c,conf,tags,cat:c==='other'?'other':conf<70?'uncertain':c})}
+  for(let i=0;i<Math.round(n*.5);i++){const w=['offstyle','object','text','polished'][i%4],id='d'+Math.random().toString(36).slice(2,12);DM.svg[id]=dsvg(Math.random()*1e6|0,'other',false);j.rejected.push({id,why:w});j.by[w]++}
+  j.scanned=n+j.rejected.length+1;
+  const t=setInterval(()=>{j.items.push(list[j.done]);j.marked.push(list[j.done].id);j.done++;if(j.done>=n){clearInterval(t);const cnt={};['male','female','anime','uncertain','other'].forEach(k=>cnt[k]=j.items.filter(i=>i.cat===k).length);
+    DM.scan={items:j.items,dupes:j.dupes};mev(DM.sess?DM.sess.name:'guest','find','scanned '+n+': '+cnt.male+' male, '+cnt.female+' female, '+cnt.anime+' anime, '+cnt.uncertain+' uncertain',{counts:cnt,tagc:{blood:j.items.filter(i=>i.tags.includes('blood')).length,'low quality':j.items.filter(i=>i.tags.includes('low quality')).length},dupes:j.dupes});
+    const u=DM.users.find(x=>DM.sess&&x.name===DM.sess.name);if(u)u.gens++;j.state='done'}},110);return{ok:true}}
+function mJob(){const j=DM.job||(DM.scan?{state:'done',total:DM.scan.items.length,done:DM.scan.items.length,items:DM.scan.items,dupes:DM.scan.dupes,error:''}:{state:'idle',total:0,done:0,items:[],dupes:0,error:''});return{...j,items:[...j.items],seen:DM.seen.size}}
+async function mockApi(p,m,b){b=b||{};const S=DM.sess,own=()=>{if(!S||S.role!=='owner')throw new Error('Owner only.')},need=()=>{if(!S)throw new Error('Please log in.')};
+  switch(p){
+  case 'me':return S?{name:S.name,role:S.role,plan:S.plan}:{};
+  case 'owner':if(b.key!=='DEMO-OWNER')throw new Error('That isn\u2019t the owner key.');return DM.sess={name:'owner',role:'owner',plan:'Owner \u00b7 never expires'};
+  case 'login':{const u=DM.users.find(x=>x.name.toLowerCase()===String(b.username||'').trim().toLowerCase());if(!u||u.pw!==b.password)throw new Error('Wrong username or password.');if(u.status!=='active')throw new Error('This account is banned.');u.seen=Date.now();return DM.sess={name:u.name,role:'customer',plan:'Customer \u00b7 '+u.plan}}
+  case 'signup':{const n=String(b.username||'').trim(),pw=String(b.password||''),k=DM.keys.find(x=>x.key===String(b.key||'').trim().toUpperCase()&&!x.off&&!x.used);
+    if(!b.agree)throw new Error('You need to agree to the notice first.');if(!/^[a-z0-9_.]{3,20}$/i.test(n))throw new Error('Username: 3 to 20 letters, numbers, dots or underscores.');
+    if(pw.length<6)throw new Error('Password needs at least 6 characters.');if(DM.users.some(x=>x.name.toLowerCase()===n.toLowerCase()))throw new Error('That username is taken.');
+    if(!k)throw new Error('That license key isn\u2019t valid.');k.used=n;
+    DM.users.push({name:n,email:'',ip:'198.51.100.'+(2+Math.random()*250|0),pw,hash:'mock$'+Math.random().toString(36).slice(2,8)+'$'+Math.random().toString(16).slice(2,10),plan:k.dur,key:k.key,joined:Date.now(),seen:Date.now(),gens:0,status:'active'});
+    mev(n,'signup','created an account');return DM.sess={name:n,role:'customer',plan:'Customer \u00b7 '+k.dur}}
+  case 'logout':DM.sess=null;return{ok:true};
+  case 'scan':need();return m==='POST'?mScan(b.n||100,b.blocker!==false,b):mJob();
+  case 'seen':need();(b.seen||[]).forEach(x=>DM.seen.add(x));return{seen:DM.seen.size};
+  case 'clear-seen':need();DM.seen.clear();return{seen:0};
+  case 'state':need();if(m==='PUT'){DM.folders=b.folders;return{ok:true}}return{folders:DM.folders};
+  case 'event':need();mev(S.name,b.type,String(b.msg||'').slice(0,120),b.n?{n:+b.n}:{});return{ok:true};
+  case 'dl':need();await new Promise(r=>setTimeout(r,900));if(!/^https?:\/\/\S+$/.test(String(b.url)))throw new Error('That doesn\u2019t look like a link.');mev(S.name,'download',b.kind+' download from a pasted link');return{token:'demo',label:String(b.kind||'video').replace(/^./,c=>c.toUpperCase()),size:'12.4 MB'};
+  case 'admin/overview':own();return{users:DM.users.map(u=>({...u,pw:undefined})),events:DM.events.slice(0,300)};
+  case 'admin/user':{own();const u=DM.users.find(x=>x.name===b.name);if(!u)throw new Error('No such account.');if(b.act==='ban')u.status=u.status==='banned'?'active':'banned';else if(b.act==='del')DM.users=DM.users.filter(x=>x!==u);else if(b.act==='pw'){const t=Math.random().toString(36).slice(2,10);u.pw=t;return{temp:t}}return{ok:true}}
+  case 'admin/seed':own();DM.users.push(...[...Array(10)].map((_,i)=>{const n='demo'+(Math.random()*9000+1000|0);return{name:n,email:n+'@example.com',ip:'203.0.113.'+(10+i),pw:'test1234',hash:'mock$x$'+i,plan:'30 days',key:'TEST-'+i,joined:Date.now(),seen:Date.now(),gens:0,status:'active'}}));return{ok:true};
+  case 'admin/rules':own();if(m==='PUT'){DM.rules=String(b.rules||'').slice(0,1500);DM.fit=+b.fit;return{ok:true}}return{rules:DM.rules||'',fit:DM.fit==null?50:DM.fit};
+  case 'admin/keys':own();return{keys:DM.keys};
+  case 'admin/newkey':{own();const c=[1,2,3].map(()=>Math.random().toString(36).slice(2,6).toUpperCase()).join('-');DM.keys.unshift({key:c,dur:b.dur||'30 days',off:false,used:null});return{key:c}}
+  case 'admin/keytoggle':{own();const k=DM.keys.find(x=>x.key===b.key);if(k)k.off=!k.off;return{ok:true}}}
+  throw new Error('Not available in demo mode.')}
+
 /* accounts + auth (server) */
 const esc=t=>String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ago=t=>{const m=(Date.now()-t)/6e4;return m<1?'just now':m<60?(m|0)+'m ago':m<1440?(m/60|0)+'h ago':(m/1440|0)+'d ago'};
-async function api(p,m,b){const r=await fetch('/api/'+p,{method:m||'GET',headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined,credentials:'same-origin'});
-  let d={};try{d=await r.json()}catch(e){}if(!r.ok)throw new Error(d.error||'Something went wrong');return d}
+let MOCK=false;
+async function api(p,m,b){
+  if(MOCK)return mockApi(p,m,b);
+  try{const r=await fetch('/api/'+p,{method:m||'GET',headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined,credentials:'same-origin'});
+    if(!(r.headers.get('content-type')||'').includes('json')){if(p==='me')return goDemo(p,m,b);throw new Error('Server not reachable')}
+    let d={};try{d=await r.json()}catch(e){}if(!r.ok)throw new Error(d.error||'Something went wrong');return d}
+  catch(e){if(p==='me'&&!MOCK)return goDemo(p,m,b);throw e}}
+function goDemo(p,m,b){MOCK=true;$('#demoNote').hidden=false;$('#key').value='DEMO-OWNER';return mockApi(p,m,b)}
 let db={users:[],events:[]},me=null,liveT=null;
 const fail=m=>$('#err').textContent=m;
-function enter(d){me=d;document.body.dataset.role=d.role;$('#plan').textContent=d.plan;$('#gate').classList.add('off');fail('');loadFolders();restore()}
+function enter(d){me=d;document.body.dataset.role=d.role;$('#plan').textContent=d.plan;$('#gate').classList.add('off');fail('');loadFolders();syncSeen().finally(restore);if(d.role==='owner')api('admin/rules').then(r=>{$('#rules').value=r.rules;$('#fit').value=r.fit;$('#fitv').textContent=r.fit}).catch(()=>{})}
 function showAuth(){$('#g1').style.display='none';$('#g2').style.display='block'}
 try{if(localStorage.getItem('mf-agree'))showAuth()}catch(e){}
 $('#agree').onchange=e=>$('#cont').disabled=!e.target.checked;
 $('#cont').onclick=()=>{try{localStorage.setItem('mf-agree','1')}catch(e){}showAuth()};
 $$('#atabs .chip').forEach(b=>b.onclick=()=>{$$('#atabs .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));$$('[data-ap]').forEach(x=>x.hidden=x.dataset.ap!==b.dataset.a);fail('')});
 const sendAuth=(p,b)=>api(p,'POST',b).then(enter).catch(e=>fail(e.message));
+$('#fit').oninput=e=>{$('#fitv').textContent=e.target.value};
+$('#saveRules').onclick=()=>api('admin/rules','PUT',{rules:$('#rules').value,fit:+$('#fit').value}).then(()=>toast('Rules saved')).catch(e=>toast(e.message));
 $('#unlock').onclick=()=>sendAuth('owner',{key:$('#key').value.trim()});
 $('#key').onkeydown=e=>{if(e.key==='Enter')$('#unlock').click()};
 $('#login').onclick=()=>sendAuth('login',{username:$('#lu').value,password:$('#lp').value});
@@ -455,31 +535,42 @@ function art(c,seed,cat,tags){
   if(tags.includes('blood')){x.strokeStyle='rgba(170,20,40,.9)';x.lineWidth=w*.03;x.lineCap='round';x.beginPath();x.moveTo(w*(.4+a*.2),h*.5);x.quadraticCurveTo(w*.62,h*.6,w*(.45+b*.3),h*.8);x.stroke()}}
 
 /* scanner (server) */
-let cat='random',busy=false,items=[],scanN=25,blocker=true,dupes=0;const tagSel=new Set();
+let cat='random',busy=false,items=[],scanN=100,blocker=true,dupes=0,skipInfo={};const tagSel=new Set();const skipTxt=()=>skipInfo.off||skipInfo.safe?'Skipped '+(skipInfo.off||0)+' off-style, '+(skipInfo.safe||0)+' for safety.':'';
 const batch={bw:false,crunch:false},CATS=['male','female','anime','uncertain'],NAME={male:'male',female:'female',anime:'anime / cartoon',uncertain:'uncertain',random:'all'};
 const tagOk=i=>[...tagSel].every(t=>(i.tags||[]).includes(t));
 const visible=()=>items.filter(i=>(cat==='random'||i.cat===cat)&&tagOk(i));
 function counts(){CATS.forEach(k=>$('#n_'+k).textContent=items.filter(i=>i.cat===k&&tagOk(i)).length);$('#n_random').textContent=items.filter(tagOk).length}
+const WHY={offstyle:'Off-style',object:'No subject',text:'Text graphics',polished:'Too polished',safety:'Safety'};
+function report(d){const el=$('#rep'),by=d.by||{},tot=Object.values(by).reduce((a,b)=>a+b,0);
+  if(!d.scanned){el.hidden=true;return}el.hidden=false;
+  $('#repS').innerHTML='Curated <b>'+d.done+'</b> from '+d.scanned+' scanned \u00b7 <b>'+tot+'</b> filtered out';
+  $('#repB').textContent=Object.keys(WHY).filter(k=>by[k]).map(k=>WHY[k]+' '+by[k]).join(' \u00b7 ')+(d.dupes?' \u00b7 Already seen '+d.dupes:'')+(d.note?' \u2014 '+d.note:'');
+  $('#repG').innerHTML=(d.rejected||[]).slice(0,48).map(x=>'<div><img loading="lazy" src="'+imgUrl(x.id)+'" alt=""><span>'+esc(WHY[x.why]||x.why)+'</span></div>').join('')}
+const seenKey=()=>'mf-seen:'+(me?me.name:'x');
+function loadSeen(){try{return JSON.parse(localStorage.getItem(seenKey())||'[]').slice(-3000)}catch(e){return []}}
+function mergeSeen(ids){try{const S=new Set(loadSeen());ids.forEach(x=>S.add(x));localStorage.setItem(seenKey(),JSON.stringify([...S].slice(-3000)))}catch(e){}}
+async function syncSeen(){const l=loadSeen();if(!l.length)return;try{await api('seen','POST',{seen:l})}catch(e){}}
 const setSeen=n=>$('#seenN2').textContent=n+' images';
 function applyBatch(){const f=(batch.bw?'grayscale(1) ':'')+(batch.crunch?'contrast(1.4) brightness(.9)':'');$$('.tile img').forEach(c=>c.style.filter=f||'none')}
 function mkTile(it,btn){
-  const t=document.createElement('div');t.className='tile';t.tabIndex=0;t.setAttribute('role','button');t.setAttribute('aria-label','Open in editor');
-  const im=document.createElement('img');im.src='/api/img/'+it.id;im.alt='';im.loading='lazy';t.append(im);
+  const t=document.createElement('div');t.className='tile';t.title=(it.reason||'')+(it.fit!=null?' \u00b7 fit '+it.fit:'');t.tabIndex=0;t.setAttribute('role','button');t.setAttribute('aria-label','Open in editor');
+  const im=document.createElement('img');im.src=imgUrl(it.id);im.alt='';im.loading='lazy';t.append(im);
   const lab=it.conf==null||!(cat==='random'||cat==='uncertain')?'':(it.cat==='uncertain'?'maybe '+(it.guess||'?'):it.cat==='other'?'other':(NAME[it.cat]||'').split(' ')[0])+' '+it.conf+'%';
-  t.insertAdjacentHTML('beforeend',(lab?'<span class="gifb">'+esc(lab)+'</span>':'')+'<span class="act">'+esc((it.tags||[]).join(' \u00b7 ')||'Edit')+'</span>');
+  t.insertAdjacentHTML('beforeend',(it.gif?'<span class="gtag">GIF</span>':'')+(lab?'<span class="gifb">'+esc(lab)+'</span>':'')+'<span class="act">'+esc((it.tags||[]).join(' \u00b7 ')||'Edit')+'</span>');
   const b=document.createElement('button');b.className='sv';b.textContent=btn.t;b.setAttribute('aria-label',btn.l);b.onclick=e=>{e.stopPropagation();btn.f(it)};t.append(b);
   const open=()=>{sel=it;loadEditor();go('edit')};t.onclick=open;t.onkeydown=e=>{if(e.key==='Enter')open()};return t}
 function draw(){
   const g=$('#grid');g.innerHTML='';const v=visible();v.forEach(it=>g.append(mkTile(it,{t:'\u2661',l:'Save to folder',f:x=>openSheet([x])})));applyBatch();
   const lb=NAME[cat]+(tagSel.size?' ('+[...tagSel].join(', ')+')':'');
-  $('#st').textContent=!items.length?'Tap Scan feed to start.':v.length?'Showing '+v.length+' '+lb+' out of '+items.length+' scanned. '+dupes+' duplicates blocked.':'Nothing '+lb+' in this scan. Try another category or scan again.'}
+  $('#st').textContent=!items.length?'Tap Scan feed to start.':v.length?'Showing '+v.length+' '+lb+' out of '+items.length+' kept.':'Nothing '+lb+' in this scan. Try another category or scan again.'}
 function fin(err){busy=false;$('#seg').classList.remove('busy');$('#find').disabled=false;$('#find').textContent='Scan feed';$('#scan').classList.remove('on');counts();draw();if(err)$('#st').textContent=err}
 async function poll(){let d;try{d=await api('scan')}catch(e){return fin(e.message)}
-  items=d.items;dupes=d.dupes;setSeen(d.seen);counts();$('#sp').style.width=(d.total?d.done/d.total*100:2)+'%';
-  if(d.state==='running'){$('#st').textContent='Scanning '+d.done+' of '+d.total+'\u2026';setTimeout(poll,700)}else fin(d.state==='error'?d.error:'')}
+  items=d.items;dupes=d.dupes;skipInfo=d;setSeen(d.seen);engineNote(d);report(d);if(d.state!=='running'&&d.marked)mergeSeen(d.marked);counts();$('#sp').style.width=(d.total?Math.min(d.done/d.total,1)*100:2)+'%';
+  if(d.state==='running'){$('#st').textContent='Kept '+d.done+' of '+d.total+' \u00b7 checked '+(d.scanned||0)+'\u2026';setTimeout(poll,700)}else fin(d.state==='error'?d.error:'')}
 async function scan(){if(busy)return;busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#find').textContent='Scanning\u2026';items=[];counts();$('#grid').innerHTML='';$('#scan').classList.add('on');$('#sp').style.width='2%';$('#st').textContent='Starting\u2026';
-  try{await api('scan','POST',{n:scanN,blocker});poll()}catch(e){fin(e.message)}}
-async function restore(){try{const d=await api('scan');setSeen(d.seen);if(d.state==='running'){busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#scan').classList.add('on');poll()}else{items=d.items;dupes=d.dupes;counts();draw()}}catch(e){}}
+  try{await api('scan','POST',{n:scanN,blocker,seen:blocker?loadSeen():[]});poll()}catch(e){fin(e.message)}}
+function engineNote(d){$('#eng').textContent=!MOCK&&d.engine==='basic'?'No AI key is set, so nothing can be sorted. Add GEMINI_API_KEY in Render.':''}
+async function restore(){try{const d=await api('scan');setSeen(d.seen);engineNote(d);if(d.state==='running'){busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#scan').classList.add('on');poll()}else{items=d.items;dupes=d.dupes;skipInfo=d;report(d);counts();draw()}}catch(e){}}
 $('#find').onclick=scan;
 $$('#nsel .chip').forEach(b=>b.onclick=()=>{scanN=+b.textContent;$$('#nsel .chip').forEach(o=>o.setAttribute('aria-pressed',o===b))});
 $$('#seg button').forEach(b=>b.onclick=()=>{cat=b.dataset.c;$$('#seg button').forEach(o=>o.setAttribute('aria-checked',o===b));draw()});
@@ -487,7 +578,7 @@ $$('#tags .chip').forEach(b=>b.onclick=()=>{const t=b.dataset.tag;tagSel.has(t)?
 $$('[data-b]').forEach(b=>b.onclick=()=>{const k=b.dataset.b;batch[k]=!batch[k];b.setAttribute('aria-pressed',batch[k]);applyBatch()});
 $('#saveAll').onclick=()=>visible().length?openSheet(visible()):toast('Nothing to save yet');
 $('#dsw').onclick=e=>{blocker=!blocker;e.currentTarget.setAttribute('aria-pressed',blocker);toast(blocker?'Duplicate blocker on':'Duplicate blocker off')};
-$('#clrseen').onclick=()=>api('clear-seen','POST',{}).then(d=>{setSeen(d.seen);toast('History cleared')});
+$('#clrseen').onclick=()=>api('clear-seen','POST',{}).then(d=>{try{localStorage.removeItem(seenKey())}catch(e){}setSeen(d.seen);toast('History cleared')});
 
 /* editor */
 const defs=[['bw','Black and white',0,100,0],['con','Contrast',50,200,100],['bri','Brightness',40,160,100],['blur','Blur',0,6,0],['pix','Pixelate',1,12,1],['sep','Sepia',0,100,0],['grain','Grain',0,100,0],['vig','Vignette',0,100,0]],P={};
@@ -498,7 +589,7 @@ function setLook(o){defs.forEach(d=>{P[d[0]]=o[d[0]]??d[4];$('#s_'+d[0]).value=P
 Object.keys(looks).forEach(n=>{const b=document.createElement('button');b.className='chip';b.textContent=n;b.onclick=()=>{setLook(looks[n]);toast(n+' applied')};$('#presets').append(b)});
 let src=document.createElement('canvas');const stage=$('#stage'),cv=$('#cv'),cx=cv.getContext('2d'),tmp=document.createElement('canvas'),crop=$('#crop');
 function fit(){cv.width=src.width;cv.height=src.height;stage.style.aspectRatio=src.width+'/'+src.height}
-function loadEditor(){closeCrop();src=document.createElement('canvas');src.width=240;src.height=300;fit();setLook({});if(!sel.id)return;const im=new Image();im.onload=()=>{src=document.createElement('canvas');src.width=im.naturalWidth||240;src.height=im.naturalHeight||300;src.getContext('2d').drawImage(im,0,0);fit();render()};im.src='/api/img/'+sel.id}
+function loadEditor(){closeCrop();src=document.createElement('canvas');src.width=240;src.height=300;fit();setLook({});if(!sel.id)return;const im=new Image();im.onload=()=>{src=document.createElement('canvas');src.width=im.naturalWidth||240;src.height=im.naturalHeight||300;src.getContext('2d').drawImage(im,0,0);fit();render()};im.src=imgUrl(sel.id)}
 function render(){const w=src.width,h=src.height,p=P.pix||1;cx.imageSmoothingEnabled=false;cx.clearRect(0,0,w,h);
   if(p>1){tmp.width=Math.ceil(w/p);tmp.height=Math.ceil(h/p);tmp.getContext('2d').drawImage(src,0,0,tmp.width,tmp.height);cx.drawImage(tmp,0,0,tmp.width,tmp.height,0,0,w,h)}else cx.drawImage(src,0,0);
   cv.style.filter=`grayscale(${P.bw/100}) contrast(${P.con/100}) brightness(${P.bri/100}) blur(${P.blur}px) sepia(${P.sep/100})`;
@@ -574,7 +665,7 @@ $('#fetch').onclick=async()=>{
   try{lastDl=await api('dl','POST',{url:link,kind,quality});$('#dmeta').textContent=lastDl.label+' \u00b7 '+lastDl.size;$('#dm').classList.add('on');$('#dpg').style.width='100%'}
   catch(e){toast(e.message);$('#dpg').style.width='0'}
   $('#fetch').disabled=false;$('#fetch').textContent='Get download'};
-$('#dsave').onclick=()=>{if(!lastDl)return;location.href='/api/file/'+lastDl.token;$('#hist').insertAdjacentHTML('afterbegin','<li>'+esc(lastDl.label)+' download<span>'+esc(lastDl.size)+'</span></li>')};
+$('#dsave').onclick=()=>{if(!lastDl)return;if(MOCK)return toast('Demo mode: nothing real to download');location.href='/api/file/'+lastDl.token;$('#hist').insertAdjacentHTML('afterbegin','<li>'+esc(lastDl.label)+' download<span>'+esc(lastDl.size)+'</span></li>')};
 
 /* gif */
 function upd(){$('#gso').textContent=(+$('#gs').value).toFixed(1)+'s';$('#geo').textContent=(+$('#ge').value).toFixed(1)+'s'}

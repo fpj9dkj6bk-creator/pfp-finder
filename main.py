@@ -2,8 +2,8 @@
 """Morgue Feed server. Standard library only, so nothing to install to start.
 Secrets (Replit lock icon): OWNER_KEY (required), then optionally
 TUMBLR_KEY, TUMBLR_SECRET, OAUTH_TOKEN, OAUTH_SECRET, ANTHROPIC_API_KEY."""
-import base64, glob, hashlib, hmac, importlib.util, json, os, random, re, secrets, shutil
-import sqlite3, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
+import base64, glob, hashlib, hmac, importlib.util, io, json, os, random, re, secrets, shutil
+import signal, sqlite3, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -18,11 +18,27 @@ ENGINE = "gemini" if GEMINI_KEY else "basic"
 MODEL = env("SCAN_MODEL", "claude-haiku-5-5")
 DL = os.path.join(BASE, "downloads"); os.makedirs(DL, exist_ok=True)
 UA = {"User-Agent": "Mozilla/5.0"}
+try: from PIL import Image   # optional: lets the scanner read GIFs and shrink big pictures
+except Exception: Image = None
 if not OWNER_KEY:
     sys.exit("Add a secret named OWNER_KEY (any long random text) and run again.")
 
+# ---------- backup: Render's free plan wipes local files when it sleeps. This keeps a copy in a PRIVATE GitHub repo. ----------
+BK_TOKEN, BK_REPO, BK_FILE = env("BACKUP_TOKEN"), env("BACKUP_REPO"), "app.db"
+DBFILE = os.path.join(BASE, "app.db"); _dirty = [0]
+def gh(method, path, body=None, raw=False):
+    h = {"Authorization": "Bearer " + BK_TOKEN, "User-Agent": "feed", "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json"}
+    rq = urllib.request.Request(f"https://api.github.com/repos/{BK_REPO}/contents/{path}", json.dumps(body).encode() if body else None, h, method=method)
+    return urllib.request.urlopen(rq, timeout=60).read()
+def restore_backup():
+    if not (BK_TOKEN and BK_REPO) or os.path.exists(DBFILE): return
+    try: open(DBFILE, "wb").write(gh("GET", BK_FILE, raw=True)); print("Restored your data from the backup repo.")
+    except urllib.error.HTTPError as e: print("No backup found yet." if e.code == 404 else f"Backup restore failed (error {e.code}).")
+    except Exception as e: print("Backup restore failed:", e)
+restore_backup()
+
 # ---------- database ----------
-db = sqlite3.connect(os.path.join(BASE, "app.db"), check_same_thread=False, isolation_level=None)
+db = sqlite3.connect(DBFILE, check_same_thread=False, isolation_level=None)
 db.row_factory = sqlite3.Row
 _lock = threading.RLock()
 db.executescript("""
@@ -39,10 +55,34 @@ def q(sql, *a):
     with _lock: return [dict(r) for r in db.execute(sql, a).fetchall()]
 def run(sql, *a):
     with _lock: db.execute(sql, a)
+    _dirty[0] = time.time()
 now = lambda: int(time.time() * 1000)
 def kget(u, k, d=None):
     r = q("select v from kv where u=? and k=?", u, k); return json.loads(r[0]["v"]) if r else d
 def kset(u, k, v): run("insert or replace into kv values(?,?,?)", u, k, json.dumps(v))
+def do_backup():
+    tmp = DBFILE + ".bak"
+    with _lock:
+        dst = sqlite3.connect(tmp); db.backup(dst); dst.close()
+    data = open(tmp, "rb").read(); os.remove(tmp)
+    try: sha = json.loads(gh("GET", BK_FILE)).get("sha")
+    except urllib.error.HTTPError as e:
+        if e.code != 404: raise
+        sha = None
+    body = {"message": "backup", "content": base64.b64encode(data).decode()}
+    if sha: body["sha"] = sha
+    gh("PUT", BK_FILE, body)
+def backup_loop():
+    last = 0
+    while True:
+        time.sleep(15); t = _dirty[0]
+        if t > last and time.time() - t >= 10:   # something changed and it has been quiet for 10 seconds
+            try: do_backup(); last = t
+            except Exception as e: print("Backup failed:", e)
+def on_term(*a):   # Render sends this just before it puts the app to sleep
+    try:
+        if BK_TOKEN and BK_REPO and _dirty[0]: do_backup()
+    finally: os._exit(0)
 def ev(u, t, msg, **m): run("insert into events(t,u,type,msg,meta) values(?,?,?,?,?)", now(), u, t, msg[:140], json.dumps(m))
 
 # ---------- passwords, sessions, limits ----------
@@ -150,19 +190,23 @@ def demo_posts(u):
     return out
 
 # ---------- the mini AI: Google Gemini (free key) looks at the pictures ----------
-STYLE = ("The owner wants profile pictures with this look: dark, macabre, early-internet or low-quality photos (grainy, flash, scanned, "
-         "compressed); gore or fake-blood makeup; messy staged horror shoots; black-and-white scans; partly hidden or cropped faces; masks, gas masks, "
-         "hoods, latex, tape, rope, collars and other restraint-style props; costume or cosplay outfits; cigarettes; graveyards and dim rooms; "
-         "creepy-cute toys and mascots. NOT a fit: bright polished fashion or commercial photos, clean filtered selfies, memes, screenshots full of text, "
-         "landscapes, products, ordinary pets, crowds, anything too small or unclear to work as a square profile picture.")
-SCHEMA = ('Reply with ONLY a JSON array, one object per image, in order: [{"i":1,"category":"male"|"female"|"anime"|"hidden"|"other","confidence":0-100,'
-          '"fit":0-100,"blood":true|false,"low_quality":true|false,"minor":true|false,"reason":"max 8 words"}]. '
+STYLE = ("The owner collects profile pictures with one very specific look. KEEP: a person is the main subject AND the photo looks like low-quality "
+         "early-internet material: grainy, dark, compressed, flash or webcam or VHS-style stills, scans, black-and-white, with an unsettling, macabre, "
+         "staged-horror or captivity-themed mood: hoods, masks, gas masks, gags or tape, rope, chains, collars, fake blood or gore makeup, partly hidden or "
+         "cropped faces, odd stickers or overlays. DO NOT KEEP: (object) objects, toys, plush toys, dolls, rooms, scenery, graves, food, animals or anything "
+         "where no person is the main subject; (text) memes, screenshots, quotes or mostly text; (polished) clean, bright, sharp, high-resolution, professional "
+         "studio or commercial photos, even when the theme is dark; (offstyle) ordinary selfies, bright fashion shots, a tight close-up of one body part, crowds, "
+         "or a person that simply does not have this look. Low quality is GOOD. Polished is BAD.")
+SCHEMA = ('Reply with ONLY a JSON array, one object per image, in order: [{"i":1,"category":"male"|"female"|"anime"|"hidden"|"other",'
+          '"verdict":"keep"|"object"|"text"|"polished"|"offstyle","confidence":0-100,"fit":0-100,"blood":true|false,"low_quality":true|false,'
+          '"minor":true|false,"reason":"max 8 words"}]. verdict: keep only if it matches the KEEP description, otherwise the matching DO NOT KEEP word. '
+          'fit = how well it matches the owner look (0 not at all, 100 perfect). '
           'male = a man or boy is the main subject and you can see enough to judge. female = a woman or girl is the main subject and you can see enough to judge. '
           'anime = anime, manga, cartoon, mascot or drawn characters of any gender. hidden = a person is there but cannot be judged (mask, hood, covered or cropped face, silhouette, only body parts). '
-          'other = no person. confidence = how sure you are; if guessing give under 60; never judge from clothing alone. '
-          'fit = how well it works as a profile picture in the owner style (0 not at all, 100 perfect). blood = visible blood, gore makeup or wounds. '
-          'low_quality = blurry, tiny, grainy or heavily compressed. minor = the person could plausibly be under 18.')
+          'other = no person. confidence = how sure you are of the category; if guessing give under 60; never judge from clothing alone. '
+          'blood = visible blood, gore makeup or wounds. low_quality = blurry, tiny, grainy or heavily compressed. minor = the person could plausibly be under 18.')
 THRESHOLD = int(env("THRESHOLD", "70"))   # below this confidence, a male/female/anime guess goes to "uncertain"
+GROUP = 8                                 # pictures per Google request: fewer requests, so the free limit lasts longer
 def prompt(n=1):
     r = kget("_cfg", "rules", "")
     return ("You sort images for a profile-picture finder. " + STYLE + (" Extra rules from the owner, follow them: " + r + "." if r else "")
@@ -170,17 +214,16 @@ def prompt(n=1):
 def num(x, d=0):
     try: return int(float(x))
     except Exception: return d
-def finish(c, conf, tags, reason="", fit=None, minor=False):
-    base = {"tags": tags, "reason": reason, "fit": fit, "minor": bool(minor), "conf": conf}
+def finish(c, conf, tags, reason="", fit=None, minor=False, verdict="keep"):
+    base = {"tags": tags, "reason": reason, "fit": fit, "minor": bool(minor), "conf": conf,
+            "verdict": verdict if verdict in ("keep", "object", "text", "polished", "offstyle") else "keep"}
     if c == "hidden": return {**base, "cat": "uncertain", "guess": ""}
     if c in ("male", "female", "anime"): return {**base, "cat": "uncertain" if conf < THRESHOLD else c, "guess": c}
     return {**base, "cat": "other", "guess": "other"}
-def basic(meta):   # no AI key: it cannot judge the picture, so it only sorts by size
-    w, h = meta.get("w", 0), meta.get("h", 0)
-    return {"cat": "uncertain", "guess": "", "conf": 0, "fit": None, "minor": False, "reason": "no AI key set",
-            "tags": ["low quality"] if w and (min(w, h) < 500 or w * h < 250000) else []}
 def classify_demo(url):
-    _, sd, c, t, cf = url.split(":"); return finish(c, int(cf), [x for x in t.split(",") if x], "demo image", 30 + int(sd) % 66)
+    _, sd, c, t, cf = url.split(":"); sd = int(sd)
+    v = "object" if c == "other" else "text" if sd % 20 == 0 else "polished" if sd % 9 == 0 else "keep"
+    return finish(c, int(cf), [x for x in t.split(",") if x], "demo image", 30 + sd % 66, False, v)
 GEM = "https://generativelanguage.googleapis.com/v1beta/"
 _model = None
 def gem_model():
@@ -197,7 +240,7 @@ def gem_model():
 class Blocked(Exception): pass
 def gem_call(parts):
     global _model
-    body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0, "responseMimeType": "application/json", "maxOutputTokens": 2000},
+    body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0, "responseMimeType": "application/json", "maxOutputTokens": 4000},
             "safetySettings": [{"category": c, "threshold": "BLOCK_NONE"} for c in
                                ("HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")]}
     for attempt in range(4):   # free tier rate-limits: wait and retry
@@ -211,75 +254,89 @@ def gem_call(parts):
     why = c.get("finishReason") or out.get("promptFeedback", {}).get("blockReason", "")
     if why in ("SAFETY", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "BLOCKLIST", "SPII") or not c.get("content", {}).get("parts"): raise Blocked(why)
     return c["content"]["parts"][0]["text"]
-def mime_of(d): return "image/png" if d[:4] == b"\x89PNG" else "image/webp" if d[8:12] == b"WEBP" else "image/jpeg"
-def gem_group(items):   # up to 5 images in ONE request: fewer calls, so the free limit lasts longer
-    parts = [{"text": prompt(len(items))}]; ok = []
-    for fp, url in items:
-        try: d = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30).read(6_000_000)
-        except Exception: continue
-        ok.append(fp); parts += [{"text": f"Image {len(ok)}:"}, {"inline_data": {"mime_type": mime_of(d), "data": base64.b64encode(d).decode()}}]
-    if not ok: return {}
+def mime_of(d): return "image/png" if d[:4] == b"\x89PNG" else "image/webp" if d[8:12] == b"WEBP" else "image/gif" if d[:3] == b"GIF" else "image/jpeg"
+def prep(d):   # shrink to 512px JPEG (a GIF becomes its first frame). Needs Pillow; without it, send as is.
+    if Image:
+        try:
+            im = Image.open(io.BytesIO(d)); im.seek(0); im = im.convert("RGB"); im.thumbnail((512, 512)); b = io.BytesIO(); im.save(b, "JPEG", quality=80)
+            return b.getvalue(), "image/jpeg"
+        except Exception: pass
+    return d, mime_of(d)
+def fetch_img(x):
+    try: return x[0], prep(urllib.request.urlopen(urllib.request.Request(x[1], headers=UA), timeout=30).read(8_000_000))
+    except Exception: return x[0], None
+def gem_group(items):   # one request for up to GROUP images
+    with ThreadPoolExecutor(8) as ex: got = [g for g in ex.map(fetch_img, items) if g[1] and g[1][1] != "image/gif"]
+    if not got: return {}
+    parts = [{"text": prompt(len(got))}]
+    for k, (fp, (d, mt)) in enumerate(got, 1): parts += [{"text": f"Image {k}:"}, {"inline_data": {"mime_type": mt, "data": base64.b64encode(d).decode()}}]
     txt = gem_call(parts).strip(); arr = json.loads(txt if txt.startswith("[") else re.search(r"\[.*\]", txt, re.S).group(0)); res = {}
     for o in arr:
         k = num(o.get("i")) - 1
-        if 0 <= k < len(ok):
-            res[ok[k]] = finish(o.get("category"), num(o.get("confidence")), [t for t, key in (("blood", "blood"), ("low quality", "low_quality")) if o.get(key)],
-                                str(o.get("reason", ""))[:80], num(o.get("fit"), 50), o.get("minor"))
+        if 0 <= k < len(got):
+            res[got[k][0]] = finish(o.get("category"), num(o.get("confidence")), [t for t, key in (("blood", "blood"), ("low quality", "low_quality")) if o.get(key)],
+                                    str(o.get("reason", ""))[:80], num(o.get("fit"), 50), o.get("minor"), o.get("verdict", "keep"))
     return res
 def gem_safe(items):
     try: return gem_group(items)
-    except Blocked as e:   # Google refused: split to find the culprit
-        if len(items) == 1:
-            hard = str(e) in ("PROHIBITED_CONTENT", "IMAGE_SAFETY", "SPII", "BLOCKLIST")   # Google's fixed rules: skip those
-            return {items[0][0]: {**basic({}), "skip": hard, "reason": "blocked by Google"}}
+    except Blocked:   # Google refused: split to find the culprit; a refused single image is skipped
+        if len(items) == 1: return {items[0][0]: {"skip": True}}
         mid = len(items) // 2; return {**gem_safe(items[:mid]), **gem_safe(items[mid:])}
-    except Exception: traceback.print_exc(); return {}
-def classify_chunk(chunk, metas):
+    except Exception as e: print("Google request failed:", e); return {}
+def classify_chunk(chunk, metas):   # only pictures that were really checked get a result
     res, live = {}, []
     for fp, url in chunk:
         if url.startswith("demo:"): res[fp] = classify_demo(url)
         else: live.append((fp, metas.get(fp, {}).get("scan") or url))
     if live and GEMINI_KEY:
-        with ThreadPoolExecutor(2) as ex:
-            for r in ex.map(gem_safe, [live[i:i + 5] for i in range(0, len(live), 5)]): res.update(r)
-    for fp, url in chunk:
-        res.setdefault(fp, basic(metas.get(fp, {})))
+        with ThreadPoolExecutor(3) as ex:
+            for r in ex.map(gem_safe, [live[i:i + GROUP] for i in range(0, len(live), GROUP)]): res.update(r)
     return res
 
-# ---------- scan job: keep looking until 25 good images, drop off-style and unsafe ones ----------
+# ---------- scan job: keep looking until it has the wanted number of good images ----------
 jobs = {}
+WHYS = ("offstyle", "object", "text", "polished", "safety")
+def is_gif(url): return url.lower().split("?")[0].endswith(".gif") or (url.startswith("demo:") and int(url.split(":")[1]) % 7 == 0)
 def scan_start(h, s, b, qs):
-    u = s["u"]; n = min(25, max(10, int(b.get("n") or 25))); blocker = bool(b.get("blocker", True))
+    u = s["u"]; n = min(100, max(10, int(b.get("n") or 100))); blocker = bool(b.get("blocker", True))
+    if LIVE and not GEMINI_KEY: raise ValueError("Add your free Google key (GEMINI_API_KEY) in Render to turn on scanning.")
     if jobs.get(u, {}).get("state") == "running": raise ValueError("A scan is already running.")
-    jobs[u] = {"state": "running", "total": n, "done": 0, "scanned": 0, "off": 0, "safe": 0, "items": [], "dupes": 0, "error": ""}
+    seen_merge(u, b.get("seen") or [])   # the browser re-sends what it remembers, so a wiped server still knows
+    jobs[u] = {"state": "running", "total": n, "done": 0, "scanned": 0, "failed": 0, "by": {k: 0 for k in WHYS}, "rejected": [], "items": [], "marked": [], "dupes": 0, "error": "", "note": ""}
     threading.Thread(target=scan_run, args=(u, n, blocker), daemon=True).start(); return {"ok": True}
 def scan_run(u, n, blocker):
     j = jobs[u]; fit_min = num(kget("_cfg", "fit", 50), 50); metas, got, page = {}, set(), 0
     try:
-        while j["done"] < n and j["scanned"] < 2 * n and page < 12:
+        while j["done"] < n and j["scanned"] + j["failed"] < 2 * n and page < 13:
             raw = posts_live(page * 20) if LIVE else demo_posts(u); page += 1
             if not raw: break
             chunk = []
             for it in raw:
                 fp, url = it[0], it[1]
-                if url.lower().split("?")[0].endswith(".gif"): continue          # images only for now
+                if is_gif(url) and not Image and not url.startswith("demo:"): continue   # reading a GIF needs Pillow
                 if fp in got or (blocker and q("select 1 from seen where u=? and fp=?", u, fp)): j["dupes"] += 1; continue
                 got.add(fp); chunk.append((fp, url)); metas[fp] = it[2] if len(it) > 2 else {}
-            chunk = chunk[:max(0, 2 * n - j["scanned"])]
+            chunk = chunk[:max(0, 2 * n - j["scanned"] - j["failed"])]
             if not chunk: continue
-            for fp, url in chunk:
-                run("insert or ignore into seen values(?,?)", u, fp); run("insert or replace into imgs values(?,?)", fp, url)
             res = classify_chunk(chunk, metas)
             for fp, url in chunk:
-                r = res[fp]; j["scanned"] += 1
-                if r.pop("skip", False) or r.pop("minor", False): j["safe"] += 1; continue
-                if r["fit"] is not None and r["fit"] < fit_min: j["off"] += 1; continue
-                r.update(id=fp, gif=False); j["items"].append(r); j["done"] += 1
+                r = res.get(fp)
+                if r is None: j["failed"] += 1; continue          # not checked: leave unseen so a later refresh retries it
+                run("insert or ignore into seen values(?,?)", u, fp); run("insert or replace into imgs values(?,?)", fp, url); j["scanned"] += 1; j["marked"].append(fp)
+                if r.get("skip") or r.get("minor"): j["by"]["safety"] += 1; continue
+                why = r["verdict"] if r["verdict"] != "keep" else ("offstyle" if r["fit"] is not None and r["fit"] < fit_min else None)
+                if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); continue
+                for k in ("verdict", "minor"): r.pop(k, None)
+                r.update(id=fp, gif=is_gif(url)); j["items"].append(r); j["done"] += 1
+            if j["failed"] >= 16 and j["failed"] > j["scanned"]:
+                j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; break
+        if j["done"] < n and not j["note"] and j["dupes"]:
+            j["note"] = f"Only {j['done']} new pictures were available. The rest of your latest posts were already shown to you."
         c = {k: sum(i["cat"] == k for i in j["items"]) for k in ("male", "female", "anime", "uncertain", "other")}
         tc = {t: sum(t in i["tags"] for i in j["items"]) for t in ("blood", "low quality")}
-        kset(u, "scan", {"items": j["items"], "dupes": j["dupes"], "off": j["off"], "safe": j["safe"], "scanned": j["scanned"]})
-        ev(u, "find", f"scanned {j['scanned']}, kept {j['done']}: {c['male']} male, {c['female']} female, {c['anime']} anime, {c['uncertain']} uncertain",
-           counts=c, tagc=tc, dupes=j["dupes"], off=j["off"], safe=j["safe"])
+        j["rejected"] = j["rejected"][:120]
+        kset(u, "scan", {k: j[k] for k in ("items", "dupes", "by", "rejected", "scanned", "failed", "note")})
+        ev(u, "find", f"scanned {j['scanned']}, kept {j['done']}, filtered {sum(j['by'].values())}", counts=c, tagc=tc, dupes=j["dupes"], by=j["by"])
         run("update users set gens=gens+1,seen=? where name=?", now(), u); j["state"] = "done"
     except urllib.error.HTTPError as e:
         j["state"] = "error"
@@ -290,9 +347,20 @@ def scan_run(u, n, blocker):
 def scan_status(h, s, b, qs):
     u = s["u"]; j = jobs.get(u) or kget(u, "scan"); seen = q("select count(*) c from seen where u=?", u)[0]["c"]
     if j is None: j = {"state": "idle", "items": []}
-    items = list(j["items"]); d = {"state": j.get("state", "done"), "total": j.get("total", len(items)), "done": j.get("done", len(items)), "items": items,
-         "dupes": j.get("dupes", 0), "off": j.get("off", 0), "safe": j.get("safe", 0), "scanned": j.get("scanned", len(items)), "error": j.get("error", "")}
-    d["seen"] = seen; d["engine"] = ENGINE if LIVE else "demo"; return d
+    items = list(j["items"])
+    d = {"state": j.get("state", "done"), "total": j.get("total", len(items)), "done": j.get("done", len(items)), "items": items, "dupes": j.get("dupes", 0),
+         "by": dict(j.get("by", {})), "rejected": list(j.get("rejected", []))[:120], "scanned": j.get("scanned", len(items)), "failed": j.get("failed", 0),
+         "note": j.get("note", ""), "error": j.get("error", "")}
+    d["seen"] = seen; d["engine"] = ENGINE if LIVE else "demo"
+    if jobs.get(u) and d["state"] == "done": d["marked"] = list(jobs[u].get("marked", []))
+    return d
+def seen_merge(u, ids):
+    rows = [(u, x) for x in list(ids)[:5000] if isinstance(x, str) and re.fullmatch(r"[0-9a-zA-Z]{8,20}", x)]
+    if rows:
+        with _lock: db.executemany("insert or ignore into seen values(?,?)", rows)
+        _dirty[0] = time.time()
+    return q("select count(*) c from seen where u=?", u)[0]["c"]
+def seen_sync(h, s, b, qs): return {"seen": seen_merge(s["u"], b.get("seen") or [])}
 def clear_seen(h, s, b, qs): run("delete from seen where u=?", s["u"]); return {"seen": 0}
 def demo_svg(seed, cat, blood):
     r = random.Random(seed); hu = [350, 200, 280, 20, 160][seed % 5]; fig = ""
@@ -389,7 +457,7 @@ def adm_newkey(h, s, b, qs):
 def adm_keytoggle(h, s, b, qs): run("update keys set revoked=1-revoked where code=?", str(b.get("key", ""))); return {"ok": True}
 
 ROUTES = {("GET", "/api/me"): me, ("POST", "/api/signup"): signup, ("POST", "/api/login"): login, ("POST", "/api/owner"): owner,
-          ("POST", "/api/logout"): logout, ("POST", "/api/scan"): scan_start, ("GET", "/api/scan"): scan_status, ("POST", "/api/clear-seen"): clear_seen,
+          ("POST", "/api/logout"): logout, ("POST", "/api/scan"): scan_start, ("GET", "/api/scan"): scan_status, ("POST", "/api/clear-seen"): clear_seen, ("POST", "/api/seen"): seen_sync,
           ("GET", "/api/state"): state_get, ("PUT", "/api/state"): state_put, ("POST", "/api/event"): event, ("POST", "/api/dl"): dl,
           ("GET", "/api/admin/overview"): adm_overview, ("POST", "/api/admin/user"): adm_user, ("POST", "/api/admin/seed"): adm_seed,
           ("GET", "/api/admin/keys"): adm_keys, ("GET", "/api/admin/rules"): adm_rules, ("PUT", "/api/admin/rules"): adm_rules_put, ("POST", "/api/admin/newkey"): adm_newkey, ("POST", "/api/admin/keytoggle"): adm_keytoggle}
@@ -452,5 +520,7 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(env("PORT", 8080))
+    if BK_TOKEN and BK_REPO: threading.Thread(target=backup_loop, daemon=True).start(); signal.signal(signal.SIGTERM, on_term)
+    print("Backup:", "on" if BK_TOKEN and BK_REPO else "off (data resets when the free host sleeps)")
     print("Feed:", "LIVE" if LIVE else "DEMO (add the Tumblr secrets to go live)", "| Scanner:", ENGINE, "| Port:", port)
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
