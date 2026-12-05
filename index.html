@@ -312,7 +312,7 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
 <section class="view" id="own">
   <h1>Owner panel</h1>
   <p class="sub">See who’s using the app and what they generate. Live data from your server.</p>
-  <div class="chips" id="otabs"><button class="chip" data-o="ov" aria-pressed="true">Overview</button><button class="chip" data-o="us" aria-pressed="false">Users</button><button class="chip" data-o="ac" aria-pressed="false">Activity</button><button class="chip" data-o="ke" aria-pressed="false">Keys</button><button class="chip" data-o="dg" aria-pressed="false">Diagnostics</button></div>
+  <div class="chips" id="otabs"><button class="chip" data-o="ov" aria-pressed="true">Overview</button><button class="chip" data-o="us" aria-pressed="false">Users</button><button class="chip" data-o="ac" aria-pressed="false">Activity</button><button class="chip" data-o="tr" aria-pressed="false">Train</button><button class="chip" data-o="ke" aria-pressed="false">Keys</button><button class="chip" data-o="dg" aria-pressed="false">Diagnostics</button></div>
   <div class="op on" id="op_ov"><div class="stats" id="stats"></div>
     <div class="card" style="margin-top:14px"><h2>Images sorted by category</h2><div id="b_cat"></div></div>
     <div class="card" style="margin-top:14px"><h2>Tags detected</h2><div id="b_tag"></div></div>
@@ -329,6 +329,23 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
     <p class="empty" style="min-height:0">Shows what Tumblr really returned for your recent scans, so you can see whether each scan finds new posts.</p>
     <div class="bar"><button class="btn main" id="probe">Test Tumblr now</button><button class="btn" id="dgRefresh">Refresh</button></div>
     <p class="empty" id="dgCur"></p><pre class="pre" id="probeOut"></pre><div id="dgScans"></div></div></div>
+  <div class="op" id="op_tr">
+    <div class="card">
+      <h2>Reference photos</h2>
+      <p class="empty" style="min-height:0">Paste image URLs that match the exact look you want. The AI reads the notes on every scan.</p>
+      <div class="field"><input type="text" id="refUrl" placeholder="https://… image URL" aria-label="Reference image URL"><button class="btn" id="refAdd">Add</button></div>
+      <input class="in" id="refNote" placeholder="Short note (optional) e.g. grainy gun-to-neck flash photo" style="margin-top:8px">
+      <div id="refList" style="margin-top:12px"></div>
+      <button class="btn main full" id="refSave" style="margin-top:10px">Save references</button>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2>Feedback & auto-improve</h2>
+      <p class="empty" style="min-height:0">On the Feed, use the ✓ / ✗ buttons on kept and rejected images. That teaches the next scans.</p>
+      <p class="empty" id="fbStats" style="min-height:0">No feedback yet.</p>
+      <div class="bar"><button class="btn main" id="fbImprove">Apply feedback to rules</button><button class="btn" id="fbRefresh">Refresh</button></div>
+      <div id="fbList" style="margin-top:10px;font-size:13px;color:var(--mute)"></div>
+    </div>
+  </div>
   <div class="op" id="op_ke"><div class="card"><h2>License keys</h2><div><div class="lbl">Key manager</div>
         <div class="chips" data-g id="dur"><button class="chip" aria-pressed="false">7 days</button><button class="chip" aria-pressed="true">30 days</button><button class="chip" aria-pressed="false">Lifetime</button></div>
         <button class="btn main full" id="gen">Generate key</button><div id="keys"></div></div></div></div>
@@ -542,7 +559,11 @@ async function mockApi(p,m,b){b=b||{};const S=DM.sess,own=()=>{if(!S||S.role!=='
   case 'admin/probe':own();throw new Error('Demo mode: there is no real Tumblr to test. Deploy main.py to try this.');
   case 'admin/keys':own();return{keys:DM.keys};
   case 'admin/newkey':{own();const c=[1,2,3].map(()=>Math.random().toString(36).slice(2,6).toUpperCase()).join('-');DM.keys.unshift({key:c,dur:b.dur||'30 days',off:false,used:null});return{key:c}}
-  case 'admin/keytoggle':{own();const k=DM.keys.find(x=>x.key===b.key);if(k)k.off=!k.off;return{ok:true}}}
+  case 'admin/keytoggle':{own();const k=DM.keys.find(x=>x.key===b.key);if(k)k.off=!k.off;return{ok:true}}
+  case 'feedback':need();DM.feedback=DM.feedback||[];DM.feedback.push({id:b.id,want:b.want,was:b.was,why:b.why,t:Date.now(),u:S.name});return{ok:true,n:DM.feedback.length};
+  case 'admin/feedback':own();return{feedback:DM.feedback||[],refs:DM.refs||[]};
+  case 'admin/refs':own();if(m==='PUT'){DM.refs=b.refs||[];return{ok:true,n:DM.refs.length}}return{refs:DM.refs||[]};
+  case 'admin/improve':own();DM.rules=(DM.rules||'')+' Prefer keep when similar to owner-approved shots.';return{ok:true,rules:DM.rules,added:'feedback summary'}}
   throw new Error('Not available in demo mode.')}
 
 /* accounts + auth (server) */
@@ -598,7 +619,29 @@ $('#ulist').addEventListener('click',async e=>{const b=e.target.closest('[data-a
   loadOwner()});
 $('#usearch').oninput=e=>{oq=e.target.value;drawUsers()};
 $('#gen10').onclick=async()=>{await api('admin/seed','POST',{});loadOwner();toast('Added 10 test accounts')};
-$$('#otabs .chip').forEach(b=>b.onclick=()=>{$$('#otabs .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));$$('#own .op').forEach(x=>x.classList.toggle('on',x.id==='op_'+b.dataset.o));if(b.dataset.o==='dg')loadDiag()});
+$$('#otabs .chip').forEach(b=>b.onclick=()=>{$$('#otabs .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));$$('#own .op').forEach(x=>x.classList.toggle('on',x.id==='op_'+b.dataset.o));if(b.dataset.o==='dg')loadDiag();if(b.dataset.o==='tr')loadTrain()});
+let refCache=[];
+function drawRefs(){
+  $('#refList').innerHTML=refCache.map((r,i)=>'<div class="keyrow"><div style="display:flex;gap:10px;align-items:center;min-width:0"><img src="'+esc(r.url)+'" alt="" style="width:44px;height:44px;object-fit:cover;border-radius:8px;background:var(--raise)"><div style="min-width:0"><code style="word-break:break-all">'+esc(r.url.slice(0,60))+(r.url.length>60?'…':'')+'</code><br><span>'+esc(r.note||'no note')+'</span></div></div><button class="chip" data-ri="'+i+'">Remove</button></div>').join('')||'<p class="empty">No references yet.</p>';
+  $$('#refList [data-ri]').forEach(b=>b.onclick=()=>{refCache.splice(+b.dataset.ri,1);drawRefs()})
+}
+async function loadTrain(){
+  try{
+    const d=await api('admin/feedback');
+    refCache=(d.refs||[]).slice();drawRefs();
+    const fb=d.feedback||[];
+    const gk=fb.filter(x=>x.want==='keep').length,rj=fb.filter(x=>x.want==='reject').length;
+    $('#fbStats').textContent=fb.length?('Feedback: '+fb.length+' total · '+gk+' should-keep · '+rj+' should-reject'):'No feedback yet.';
+    $('#fbList').innerHTML=fb.slice(-15).reverse().map(x=>'<div class="ev"><span class="dt"></span><div><b>'+esc(x.want)+'</b> '+(x.was?'(was '+esc(x.was)+') ':'')+esc(x.id||'')+' '+(x.why?esc(x.why):'')+'</div><small>'+ago(x.t)+'</small></div>').join('')||''
+  }catch(e){toast(e.message)}
+}
+$('#refAdd').onclick=()=>{
+  const url=$('#refUrl').value.trim();if(!url)return toast('Paste an image URL first');
+  refCache.push({url,note:$('#refNote').value.trim(),t:Date.now()});$('#refUrl').value='';$('#refNote').value='';drawRefs()
+};
+$('#refSave').onclick=async()=>{try{await api('admin/refs','PUT',{refs:refCache});toast('References saved')}catch(e){toast(e.message)}};
+$('#fbRefresh').onclick=loadTrain;
+$('#fbImprove').onclick=async()=>{try{const d=await api('admin/improve','POST',{});if(d.rules)$('#rules').value=d.rules;toast(d.added?'Rules updated from feedback':'Nothing new to add');loadTrain()}catch(e){toast(e.message)}};
 $$('#itabs .chip').forEach(b=>b.onclick=()=>{$$('#itabs .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));$$('#info .op').forEach(x=>x.classList.toggle('on',x.id==='info_'+b.dataset.i))});
 $$('#afil .chip').forEach(b=>b.onclick=()=>{ofil=b.dataset.f;$$('#afil .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));drawActs()});
 $('#live').onclick=e=>{const on=e.currentTarget.getAttribute('aria-pressed')!=='true';e.currentTarget.setAttribute('aria-pressed',on);clearInterval(liveT);if(on)liveT=setInterval(loadOwner,3000)};
@@ -651,7 +694,9 @@ function report(d){const el=$('#rep'),by=d.by||{},tot=Object.values(by).reduce((
   if(!d.scanned){el.hidden=true;return}el.hidden=false;
   $('#repS').innerHTML='Curated <b>'+d.done+'</b> from '+d.scanned+' scanned \u00b7 <b>'+tot+'</b> filtered out';
   $('#repB').textContent=Object.keys(WHY).filter(k=>by[k]).map(k=>WHY[k]+' '+by[k]).join(' \u00b7 ')+(d.dupes?' \u00b7 Already seen '+d.dupes:'')+(d.like?' \u00b7 Look-alikes '+d.like:'')+(d.calls?' \u00b7 Tumblr requests '+d.calls:'')+srcTxt(d)+(d.note?' \u2014 '+d.note:'');
-  $('#repG').innerHTML=(d.rejected||[]).slice(0,48).map(x=>'<div><img loading="lazy" src="'+imgUrl(x.id)+'" alt=""><span>'+esc(WHY[x.why]||x.why)+'</span></div>').join('')}
+  $('#repG').innerHTML=(d.rejected||[]).slice(0,48).map(x=>'<div data-rid="'+esc(x.id)+'" data-why="'+esc(x.why||'')+'"><img loading="lazy" src="'+imgUrl(x.id)+'" alt=""><span>'+esc(WHY[x.why]||x.why)+'</span><button type="button" class="chip fb-keep" style="position:absolute;left:4px;top:4px;padding:2px 6px;font-size:11px" title="AI was wrong — should keep">✓</button></div>').join('')}
+  $$('#repG [data-rid]').forEach(el=>{const b=el.querySelector('.fb-keep');if(b)b.onclick=e=>{e.stopPropagation();sendFb(el.dataset.rid,'keep','rejected',el.dataset.why)}})
+}
 const curKey=()=>'mf-cur:'+(me?me.name:'x');
 function loadCur(){try{return JSON.parse(localStorage.getItem(curKey())||'null')}catch(e){return null}}
 function saveCur(c){try{localStorage.setItem(curKey(),JSON.stringify(c))}catch(e){}}
@@ -661,12 +706,20 @@ function mergeSeen(ids){try{const S=new Set(loadSeen());ids.forEach(x=>S.add(x))
 async function syncSeen(){const l=loadSeen();if(!l.length)return;try{await api('seen','POST',{seen:l})}catch(e){}}
 const setSeen=n=>$('#seenN2').textContent=n+' images';
 function applyBatch(){const f=(batch.bw?'grayscale(1) ':'')+(batch.crunch?'contrast(1.4) brightness(.9)':'');$$('.tile img').forEach(c=>c.style.filter=f||'none')}
+function sendFb(id,want,was,why){
+  api('feedback','POST',{id,want,was:was||'',why:why||'',reason:''}).then(()=>toast(want==='keep'?'Marked should keep':'Marked should reject')).catch(e=>toast(e.message))
+}
 function mkTile(it,btn){
   const t=document.createElement('div');t.className='tile';t.title=(it.reason||'')+(it.fit!=null?' \u00b7 fit '+it.fit:'');t.tabIndex=0;t.setAttribute('role','button');t.setAttribute('aria-label','Open in editor');
   const im=document.createElement('img');im.src=imgUrl(it.id);im.alt='';im.loading='lazy';t.append(im);
   const lab=it.conf==null||!(cat==='random'||cat==='uncertain')?'':(it.cat==='uncertain'?'maybe '+(it.guess||'?'):it.cat==='other'?'other':(NAME[it.cat]||'').split(' ')[0])+' '+it.conf+'%';
   t.insertAdjacentHTML('beforeend',(it.gif?'<span class="gtag">GIF</span>':'')+(lab?'<span class="gifb">'+esc(lab)+'</span>':'')+'<span class="act">'+esc((it.tags||[]).join(' \u00b7 ')||'Edit')+'</span>');
   const b=document.createElement('button');b.className='sv';b.textContent=btn.t;b.setAttribute('aria-label',btn.l);b.onclick=e=>{e.stopPropagation();btn.f(it)};t.append(b);
+  // feedback: reject a kept image if AI was wrong
+  if(btn.t==='\u2661'){
+    const x=document.createElement('button');x.className='sv';x.style.right='42px';x.textContent='\u2715';x.title='AI was wrong — should reject';x.setAttribute('aria-label','Mark should reject');
+    x.onclick=e=>{e.stopPropagation();sendFb(it.id,'reject','kept',it.reason||'')};t.append(x)
+  }
   const open=()=>{sel=it;loadEditor();go('edit')};t.onclick=open;t.onkeydown=e=>{if(e.key==='Enter')open()};return t}
 function draw(){
   const g=$('#grid');g.innerHTML='';const v=visible();v.forEach(it=>g.append(mkTile(it,{t:'\u2661',l:'Save to folder',f:x=>openSheet([x])})));applyBatch();
