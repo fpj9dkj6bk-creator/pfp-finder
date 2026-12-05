@@ -258,8 +258,8 @@ def items_from_posts(posts, lane):
 def sources(u, cur, j):
     """Stem model – live expansion during a scan.
     Seeds: following list + recent likes + owner-configured seed blogs.
-    For every photo post we find, enqueue the original poster (root blog)
-    and keep expanding until page / blog budget is spent.
+    Expansion only happens for blogs that already produced a KEEPER
+    (scan_run pushes those into j['expand']). No random-account drift.
     """
     MAX_BLOGS = int(kget("_cfg", "max_blogs", 40) or 40)
     MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 2) or 2)
@@ -268,6 +268,7 @@ def sources(u, cur, j):
     visited = set(cur.get("visited", []))
     queue = list(cur.get("queue", []))
     boff = cur.setdefault("boff", {})
+    j.setdefault("expand", [])
 
     # build initial seeds (only once per scan)
     if not queue and not visited:
@@ -301,7 +302,17 @@ def sources(u, cur, j):
         cur["visited"] = list(visited)
 
     pages_done = 0
-    while queue and len(visited) < MAX_BLOGS and pages_done < MAX_TOTAL_PAGES:
+    while len(visited) < MAX_BLOGS and pages_done < MAX_TOTAL_PAGES:
+        # pull any blogs that produced keepers (filled by scan_run)
+        while j.get("expand"):
+            origin = j["expand"].pop(0)
+            if origin and origin not in visited and origin not in queue:
+                queue.append(origin)
+                j["log"].append(f"stem keep → {origin}")
+
+        if not queue:
+            break
+
         name = queue.pop(0)
         if not name or name in visited: continue
         visited.add(name)
@@ -332,13 +343,7 @@ def sources(u, cur, j):
             if items:
                 yield "stem", items
 
-            for po in posts:
-                origin = root_blog(po)
-                if (origin and origin not in visited and origin not in queue
-                        and len(visited) + len(queue) < MAX_BLOGS * 2):
-                    queue.append(origin)
-                    j["log"].append(f"stem → {origin}")
-
+            # no more auto-expand from every post — only from keepers via j['expand']
             if pages_done >= MAX_TOTAL_PAGES:
                 break
 
@@ -358,27 +363,61 @@ def demo_posts(u):
     return out
 
 # ---------- the mini AI: Google Gemini (free key) looks at the pictures ----------
-STYLE = ("The owner collects profile pictures with one very specific look. KEEP: a person is the main subject AND the photo looks like low-quality "
-         "early-internet material: grainy, dark, compressed, flash or webcam or VHS-style stills, scans, black-and-white, with an unsettling, macabre, "
-         "staged-horror or captivity-themed mood: hoods, masks, gas masks, gags or tape, rope, chains, collars, fake blood or gore makeup, partly hidden or "
-         "cropped faces, odd stickers or overlays. DO NOT KEEP: (object) objects, toys, plush toys, dolls, rooms, scenery, graves, food, animals or anything "
-         "where no person is the main subject; (text) memes, screenshots, quotes or mostly text; (polished) clean, bright, sharp, high-resolution, professional "
-         "studio or commercial photos, even when the theme is dark; (offstyle) ordinary selfies, bright fashion shots, a tight close-up of one body part, crowds, "
-         "or a person that simply does not have this look. Low quality is GOOD. Polished is BAD.")
-SCHEMA = ('Reply with ONLY a JSON array, one object per image, in order: [{"i":1,"category":"male"|"female"|"anime"|"hidden"|"other",'
-          '"verdict":"keep"|"object"|"text"|"polished"|"offstyle","confidence":0-100,"fit":0-100,"blood":true|false,"low_quality":true|false,'
-          '"minor":true|false,"reason":"max 8 words"}]. verdict: keep only if it matches the KEEP description, otherwise the matching DO NOT KEEP word. '
-          'fit = how well it matches the owner look (0 not at all, 100 perfect). '
-          'male = a man or boy is the main subject and you can see enough to judge. female = a woman or girl is the main subject and you can see enough to judge. '
-          'anime = anime, manga, cartoon, mascot or drawn characters of any gender. hidden = a person is there but cannot be judged (mask, hood, covered or cropped face, silhouette, only body parts). '
-          'other = no person. confidence = how sure you are of the category; if guessing give under 60; never judge from clothing alone. '
-          'blood = visible blood, gore makeup or wounds. low_quality = blurry, tiny, grainy or heavily compressed. minor = the person could plausibly be under 18.')
-THRESHOLD = int(env("THRESHOLD", "70"))   # below this confidence, a male/female/anime guess goes to "uncertain"
-GROUP = 8                                 # pictures per Google request: fewer requests, so the free limit lasts longer
+STYLE = (
+    "The owner collects profile pictures with a very specific dark, staged-horror look. "
+    "KEEP only when ALL of these are true: (1) a person is the clear main subject, (2) the image feels low-quality / grainy / compressed / flash or webcam or VHS / early-internet, "
+    "NOT clean studio photography, (3) the mood is unsettling, macabre, captivity, or staged violence as aesthetic — examples the owner likes: "
+    "gun or blade held as a prop against a neck or face, blood on skin boots or floor, latex or leather hoods masks gags collars rope, "
+    "kissing or close to a skull, pale or corpse-like makeup, distorted or partly hidden faces, dark outdoor night shots with weapons as props, "
+    "soft pastel-with-rope or cigarette stills that still feel wrong or captive. "
+    "Low quality, grain, blur and heavy compression are GOOD. "
+    "DO NOT KEEP: (object) no person as main subject, pure objects rooms animals food; "
+    "(text) memes screenshots quotes heavy text; "
+    "(polished) sharp bright professional fashion or studio shots even if dark clothing; "
+    "(offstyle) normal selfies, smiling portraits, bright casual photos, crowds, or anything that lacks the staged-horror / captivity mood. "
+    "When unsure, prefer reject (offstyle) over keep."
+)
+SCHEMA = (
+    'Reply with ONLY a JSON array, one object per image, in order: '
+    '[{"i":1,"category":"male"|"female"|"anime"|"hidden"|"other",'
+    '"verdict":"keep"|"object"|"text"|"polished"|"offstyle","confidence":0-100,"fit":0-100,'
+    '"blood":true|false,"low_quality":true|false,"minor":true|false,"reason":"max 8 words"}]. '
+    'verdict keep ONLY if it matches the KEEP description; otherwise the matching DO NOT KEEP word. '
+    'fit = how well it matches the owner look (0 not at all, 100 perfect). '
+    'male/female = gender of main subject when visible enough to judge; anime = drawn/cartoon; '
+    'hidden = person present but face covered/cropped/silhouette; other = no person. '
+    'confidence under 60 if guessing. blood = visible blood or gore makeup. low_quality = grainy/blurry/compressed. '
+    'minor = person could plausibly be under 18 — if true you MUST set verdict offstyle or skip.'
+)
+THRESHOLD = int(env("THRESHOLD", "70"))
+GROUP = 8
+def feedback_blurb():
+    """Short text from recent owner corrections + reference notes, injected into the prompt."""
+    fb = kget("_cfg", "feedback", [])[-30:]
+    refs = kget("_cfg", "refs", [])[-12:]
+    parts = []
+    if refs:
+        notes = [str(r.get("note") or "").strip() for r in refs if str(r.get("note") or "").strip()]
+        if notes:
+            parts.append("Owner reference notes (match this look): " + "; ".join(notes[:8]))
+        parts.append(f"Owner has uploaded {len(refs)} reference photo(s) of the exact style to keep.")
+    if fb:
+        good = [x for x in fb if x.get("want") == "keep"]
+        bad = [x for x in fb if x.get("want") == "reject"]
+        if good:
+            parts.append("Owner marked these as SHOULD KEEP (learn from them): " +
+                         "; ".join(f"{g.get('reason') or g.get('id','')}" for g in good[-8:]))
+        if bad:
+            parts.append("Owner marked these as SHOULD REJECT: " +
+                         "; ".join(f"{b.get('reason') or b.get('why') or b.get('id','')}" for b in bad[-8:]))
+    return " ".join(parts)
 def prompt(n=1):
     r = kget("_cfg", "rules", "")
-    return ("You sort images for a profile-picture finder. " + STYLE + (" Extra rules from the owner, follow them: " + r + "." if r else "")
-            + f" You will get {n} image(s). " + SCHEMA)
+    extra = feedback_blurb()
+    return ("You sort images for a profile-picture finder. " + STYLE +
+            (" Extra rules from the owner, follow them: " + r + "." if r else "") +
+            (" " + extra if extra else "") +
+            f" You will get {n} image(s). " + SCHEMA)
 def num(x, d=0):
     try: return int(float(x))
     except Exception: return d
@@ -505,7 +544,7 @@ def scan_start(h, s, b, qs):
     cc = b.get("cursor")
     if isinstance(cc, dict) and not kget(u, "cur") and len(json.dumps(cc)) < 60000: kset(u, "cur", cc)   # ...and where it stopped reading Tumblr
     jobs[u] = {"state": "running", "total": n, "done": 0, "scanned": 0, "failed": 0, "like": 0, "pages": 0, "by": {k: 0 for k in WHYS}, "rejected": [], "items": [],
-               "marked": [], "dupes": 0, "error": "", "note": "", "src": {}, "log": [], "trace": [], "last_new": None}
+               "marked": [], "dupes": 0, "error": "", "note": "", "src": {}, "log": [], "trace": [], "last_new": None, "expand": []}
     threading.Thread(target=scan_run, args=(u, n, blocker), daemon=True).start(); return {"ok": True}
 def scan_run(u, n, blocker):
     j = jobs[u]; fit_min = num(kget("_cfg", "fit", 50), 50); metas, got, t0 = {}, set(), time.time()
@@ -541,6 +580,9 @@ def scan_run(u, n, blocker):
                     if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); trace(meta, fp, "filtered:" + why); continue
                     for k in ("verdict", "minor"): r.pop(k, None)
                     r.update(id=fp, gif=is_gif(url), pid=meta.get("pid", ""), blog=meta.get("blog", "")); j["items"].append(r); j["done"] += 1; st["kept"] += 1; trace(meta, fp, "kept")
+                    # only expand stem to blogs that produced a keeper
+                    origin = (meta.get("origin") or meta.get("blog") or "").lower().strip()
+                    if origin: j.setdefault("expand", []).append(origin)
             if _daily[0] > t0: j["note"] = "Google's daily free limit is used up. Try again tomorrow."; broke = True; break
             if j["failed"] >= 16 and j["failed"] > j["scanned"]: j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; broke = True; break
             if j["done"] >= n or j["scanned"] + j["failed"] >= 2 * n or j["pages"] >= 60: broke = True; break
@@ -670,6 +712,49 @@ def adm_seed(h, s, b, qs):
     return {"ok": True}
 def adm_rules(h, s, b, qs): return {"rules": kget("_cfg", "rules", ""), "fit": kget("_cfg", "fit", 50), "tags": ", ".join(kget("_cfg", "tags", []))}
 def adm_rules_put(h, s, b, qs): kset("_cfg", "rules", str(b.get("rules", ""))[:1500]); kset("_cfg", "fit", min(100, max(0, num(b.get("fit"), 50)))); kset("_cfg", "tags", [t.strip().lower().lstrip("#") for t in str(b.get("tags", "")).split(",") if t.strip()][:10]); return {"ok": True}
+def feedback_post(h, s, b, qs):
+    """Logged-in user marks AI right/wrong. want=keep|reject."""
+    if not s: raise ValueError("Please log in.")
+    fid = str(b.get("id") or "")[:40]
+    want = str(b.get("want") or "").lower()
+    if want not in ("keep", "reject"): raise ValueError("want must be keep or reject")
+    if not fid: raise ValueError("Missing image id")
+    entry = {"id": fid, "want": want, "was": str(b.get("was") or "")[:20],
+             "why": str(b.get("why") or "")[:80], "reason": str(b.get("reason") or "")[:120],
+             "u": s["u"], "t": now()}
+    fb = kget("_cfg", "feedback", [])
+    fb.append(entry)
+    kset("_cfg", "feedback", fb[-200:])
+    ev(s["u"], "feedback", f"marked {want}: {fid[:12]}", want=want)
+    return {"ok": True, "n": len(kget("_cfg", "feedback", []))}
+def adm_feedback(h, s, b, qs):
+    return {"feedback": kget("_cfg", "feedback", [])[-80:], "refs": kget("_cfg", "refs", [])}
+def adm_refs_put(h, s, b, qs):
+    """Owner sets reference photo list: [{url, note}]."""
+    refs = b.get("refs")
+    if not isinstance(refs, list): raise ValueError("refs must be a list")
+    clean = []
+    for r in refs[:120]:
+        if not isinstance(r, dict): continue
+        url = str(r.get("url") or "").strip()
+        if not url.startswith(("http://", "https://", "data:")): continue
+        clean.append({"url": url[:400000], "note": str(r.get("note") or "")[:200], "t": r.get("t") or now()})
+    kset("_cfg", "refs", clean)
+    return {"ok": True, "n": len(clean)}
+def adm_improve(h, s, b, qs):
+    """Fold recent feedback into owner rules (simple auto-improve)."""
+    fb = kget("_cfg", "feedback", [])[-40:]
+    if not fb: raise ValueError("No feedback yet. Mark some images first.")
+    good = [x for x in fb if x.get("want") == "keep"]
+    bad = [x for x in fb if x.get("want") == "reject"]
+    lines = []
+    if good: lines.append("Prefer keep when similar to recent owner-approved shots (blood, hoods, prop weapons, grain, captivity mood).")
+    if bad: lines.append("Reject polished, bright, ordinary selfies, and anything the owner recently marked reject.")
+    blob = " ".join(lines)
+    old = kget("_cfg", "rules", "") or ""
+    if blob and blob not in old:
+        kset("_cfg", "rules", (old + " " + blob).strip()[:1500])
+    return {"ok": True, "rules": kget("_cfg", "rules", ""), "added": blob}
 def adm_trace(h, s, b, qs):
     u = qs.get("u", ["owner"])[0]; return {"scans": kget(u, "traces", []), "cursor": kget(u, "cur", {})}
 def adm_probe(h, s, b, qs):   # asks the real Tumblr API what it will give us, and shows the raw numbers
@@ -698,8 +783,12 @@ def adm_keytoggle(h, s, b, qs): run("update keys set revoked=1-revoked where cod
 ROUTES = {("GET", "/api/me"): me, ("POST", "/api/signup"): signup, ("POST", "/api/login"): login, ("POST", "/api/owner"): owner,
           ("POST", "/api/logout"): logout, ("POST", "/api/scan"): scan_start, ("GET", "/api/scan"): scan_status, ("POST", "/api/clear-seen"): clear_seen, ("POST", "/api/seen"): seen_sync,
           ("GET", "/api/state"): state_get, ("PUT", "/api/state"): state_put, ("POST", "/api/event"): event, ("POST", "/api/dl"): dl,
+          ("POST", "/api/feedback"): feedback_post,
           ("GET", "/api/admin/overview"): adm_overview, ("POST", "/api/admin/user"): adm_user, ("POST", "/api/admin/seed"): adm_seed,
-          ("GET", "/api/admin/keys"): adm_keys, ("GET", "/api/admin/trace"): adm_trace, ("POST", "/api/admin/probe"): adm_probe, ("GET", "/api/admin/rules"): adm_rules, ("PUT", "/api/admin/rules"): adm_rules_put, ("POST", "/api/admin/newkey"): adm_newkey, ("POST", "/api/admin/keytoggle"): adm_keytoggle}
+          ("GET", "/api/admin/keys"): adm_keys, ("GET", "/api/admin/trace"): adm_trace, ("POST", "/api/admin/probe"): adm_probe,
+          ("GET", "/api/admin/rules"): adm_rules, ("PUT", "/api/admin/rules"): adm_rules_put,
+          ("GET", "/api/admin/feedback"): adm_feedback, ("PUT", "/api/admin/refs"): adm_refs_put, ("POST", "/api/admin/improve"): adm_improve,
+          ("POST", "/api/admin/newkey"): adm_newkey, ("POST", "/api/admin/keytoggle"): adm_keytoggle}
 PUBLIC = {"me", "signup", "login", "owner", "logout"}
 
 class H(BaseHTTPRequestHandler):

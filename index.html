@@ -332,11 +332,16 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
   <div class="op" id="op_tr">
     <div class="card">
       <h2>Reference photos</h2>
-      <p class="empty" style="min-height:0">Paste image URLs that match the exact look you want. The AI reads the notes on every scan.</p>
-      <div class="field"><input type="text" id="refUrl" placeholder="https://… image URL" aria-label="Reference image URL"><button class="btn" id="refAdd">Add</button></div>
-      <input class="in" id="refNote" placeholder="Short note (optional) e.g. grainy gun-to-neck flash photo" style="margin-top:8px">
-      <div id="refList" style="margin-top:12px"></div>
-      <button class="btn main full" id="refSave" style="margin-top:10px">Save references</button>
+      <p class="empty" style="min-height:0">Import from your gallery. Pick as many as you want (or none). They stay on this server and guide every scan.</p>
+      <input type="file" id="refFile" accept="image/*" multiple style="display:none" aria-label="Import reference photos">
+      <div class="bar" style="margin-bottom:8px">
+        <button class="btn main" id="refPick">Import from gallery</button>
+        <button class="btn" id="refClear">Clear all</button>
+      </div>
+      <input class="in" id="refNote" placeholder="Optional note for this batch (e.g. grainy captivity look)">
+      <p class="empty" id="refStatus" style="min-height:0;margin:8px 0 0">No references yet.</p>
+      <div id="refList" style="margin-top:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:8px"></div>
+      <button class="btn main full" id="refSave" style="margin-top:12px">Save references</button>
     </div>
     <div class="card" style="margin-top:14px">
       <h2>Feedback & auto-improve</h2>
@@ -621,9 +626,35 @@ $('#usearch').oninput=e=>{oq=e.target.value;drawUsers()};
 $('#gen10').onclick=async()=>{await api('admin/seed','POST',{});loadOwner();toast('Added 10 test accounts')};
 $$('#otabs .chip').forEach(b=>b.onclick=()=>{$$('#otabs .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));$$('#own .op').forEach(x=>x.classList.toggle('on',x.id==='op_'+b.dataset.o));if(b.dataset.o==='dg')loadDiag();if(b.dataset.o==='tr')loadTrain()});
 let refCache=[];
+function refStatus(){
+  const el=$('#refStatus');
+  if(!el)return;
+  el.textContent=refCache.length?(refCache.length+' reference photo'+(refCache.length===1?'':'s')+' ready'):'No references yet.';
+}
 function drawRefs(){
-  $('#refList').innerHTML=refCache.map((r,i)=>'<div class="keyrow"><div style="display:flex;gap:10px;align-items:center;min-width:0"><img src="'+esc(r.url)+'" alt="" style="width:44px;height:44px;object-fit:cover;border-radius:8px;background:var(--raise)"><div style="min-width:0"><code style="word-break:break-all">'+esc(r.url.slice(0,60))+(r.url.length>60?'…':'')+'</code><br><span>'+esc(r.note||'no note')+'</span></div></div><button class="chip" data-ri="'+i+'">Remove</button></div>').join('')||'<p class="empty">No references yet.</p>';
-  $$('#refList [data-ri]').forEach(b=>b.onclick=()=>{refCache.splice(+b.dataset.ri,1);drawRefs()})
+  refStatus();
+  const g=$('#refList');
+  g.innerHTML=refCache.map((r,i)=>'<div style="position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;background:var(--raise)"><img src="'+esc(r.url)+'" alt="" style="width:100%;height:100%;object-fit:cover"><button type="button" class="chip" data-ri="'+i+'" style="position:absolute;top:4px;right:4px;padding:2px 7px;font-size:11px">✕</button></div>').join('');
+  $$('#refList [data-ri]').forEach(b=>b.onclick=e=>{e.preventDefault();refCache.splice(+b.dataset.ri,1);drawRefs()});
+}
+function readRefFile(file){
+  return new Promise((resolve,reject)=>{
+    const img=new Image();
+    const fr=new FileReader();
+    fr.onload=()=>{
+      img.onload=()=>{
+        const max=512,scale=Math.min(1,max/Math.max(img.width,img.height));
+        const w=Math.max(1,Math.round(img.width*scale)),h=Math.max(1,Math.round(img.height*scale));
+        const c=document.createElement('canvas');c.width=w;c.height=h;
+        c.getContext('2d').drawImage(img,0,0,w,h);
+        resolve(c.toDataURL('image/jpeg',0.72));
+      };
+      img.onerror=()=>reject(new Error('Could not read image'));
+      img.src=fr.result;
+    };
+    fr.onerror=()=>reject(new Error('Could not read file'));
+    fr.readAsDataURL(file);
+  });
 }
 async function loadTrain(){
   try{
@@ -632,14 +663,30 @@ async function loadTrain(){
     const fb=d.feedback||[];
     const gk=fb.filter(x=>x.want==='keep').length,rj=fb.filter(x=>x.want==='reject').length;
     $('#fbStats').textContent=fb.length?('Feedback: '+fb.length+' total · '+gk+' should-keep · '+rj+' should-reject'):'No feedback yet.';
-    $('#fbList').innerHTML=fb.slice(-15).reverse().map(x=>'<div class="ev"><span class="dt"></span><div><b>'+esc(x.want)+'</b> '+(x.was?'(was '+esc(x.was)+') ':'')+esc(x.id||'')+' '+(x.why?esc(x.why):'')+'</div><small>'+ago(x.t)+'</small></div>').join('')||''
+    $('#fbList').innerHTML=fb.slice(-15).reverse().map(x=>'<div class="ev"><span class="dt"></span><div><b>'+esc(x.want)+'</b> '+(x.was?'(was '+esc(x.was)+') ':'')+esc(x.id||'')+' '+(x.why?esc(x.why):'')+'</div><small>'+ago(x.t)+'</small></div>').join('')||'';
   }catch(e){toast(e.message)}
 }
-$('#refAdd').onclick=()=>{
-  const url=$('#refUrl').value.trim();if(!url)return toast('Paste an image URL first');
-  refCache.push({url,note:$('#refNote').value.trim(),t:Date.now()});$('#refUrl').value='';$('#refNote').value='';drawRefs()
+$('#refPick').onclick=()=>$('#refFile').click();
+$('#refClear').onclick=()=>{refCache=[];drawRefs();toast('Cleared')};
+$('#refFile').onchange=async e=>{
+  const files=[...e.target.files||[]];
+  e.target.value='';
+  if(!files.length)return;
+  const note=$('#refNote').value.trim();
+  toast('Importing '+files.length+'…');
+  let ok=0;
+  for(const f of files){
+    if(!f.type.startsWith('image/'))continue;
+    try{
+      const url=await readRefFile(f);
+      refCache.push({url,note,t:Date.now()});
+      ok++;
+    }catch(err){}
+  }
+  drawRefs();
+  toast(ok?'Added '+ok+' photo'+(ok===1?'':'s'):'No images imported');
 };
-$('#refSave').onclick=async()=>{try{await api('admin/refs','PUT',{refs:refCache});toast('References saved')}catch(e){toast(e.message)}};
+$('#refSave').onclick=async()=>{try{await api('admin/refs','PUT',{refs:refCache});toast('Saved '+refCache.length+' references')}catch(e){toast(e.message)}};
 $('#fbRefresh').onclick=loadTrain;
 $('#fbImprove').onclick=async()=>{try{const d=await api('admin/improve','POST',{});if(d.rules)$('#rules').value=d.rules;toast(d.added?'Rules updated from feedback':'Nothing new to add');loadTrain()}catch(e){toast(e.message)}};
 $$('#itabs .chip').forEach(b=>b.onclick=()=>{$$('#itabs .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));$$('#info .op').forEach(x=>x.classList.toggle('on',x.id==='info_'+b.dataset.i))});
@@ -694,8 +741,8 @@ function report(d){const el=$('#rep'),by=d.by||{},tot=Object.values(by).reduce((
   if(!d.scanned){el.hidden=true;return}el.hidden=false;
   $('#repS').innerHTML='Curated <b>'+d.done+'</b> from '+d.scanned+' scanned \u00b7 <b>'+tot+'</b> filtered out';
   $('#repB').textContent=Object.keys(WHY).filter(k=>by[k]).map(k=>WHY[k]+' '+by[k]).join(' \u00b7 ')+(d.dupes?' \u00b7 Already seen '+d.dupes:'')+(d.like?' \u00b7 Look-alikes '+d.like:'')+(d.calls?' \u00b7 Tumblr requests '+d.calls:'')+srcTxt(d)+(d.note?' \u2014 '+d.note:'');
-  $('#repG').innerHTML=(d.rejected||[]).slice(0,48).map(x=>'<div data-rid="'+esc(x.id)+'" data-why="'+esc(x.why||'')+'"><img loading="lazy" src="'+imgUrl(x.id)+'" alt=""><span>'+esc(WHY[x.why]||x.why)+'</span><button type="button" class="chip fb-keep" style="position:absolute;left:4px;top:4px;padding:2px 6px;font-size:11px" title="AI was wrong — should keep">✓</button></div>').join('')}
-  $$('#repG [data-rid]').forEach(el=>{const b=el.querySelector('.fb-keep');if(b)b.onclick=e=>{e.stopPropagation();sendFb(el.dataset.rid,'keep','rejected',el.dataset.why)}})
+  $('#repG').innerHTML=(d.rejected||[]).slice(0,48).map(x=>'<div data-rid="'+esc(x.id)+'" data-why="'+esc(x.why||'')+'"><img loading="lazy" src="'+imgUrl(x.id)+'" alt=""><span>'+esc(WHY[x.why]||x.why)+'</span><button type="button" class="chip fb-keep" style="position:absolute;left:4px;top:4px;padding:2px 6px;font-size:11px" title="AI was wrong — should keep">✓</button></div>').join('');
+  $$('#repG [data-rid]').forEach(el=>{const b=el.querySelector('.fb-keep');if(b)b.onclick=e=>{e.stopPropagation();sendFb(el.dataset.rid,'keep','rejected',el.dataset.why)}});
 }
 const curKey=()=>'mf-cur:'+(me?me.name:'x');
 function loadCur(){try{return JSON.parse(localStorage.getItem(curKey())||'null')}catch(e){return null}}
