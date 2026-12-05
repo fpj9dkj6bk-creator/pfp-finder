@@ -183,13 +183,35 @@ def norm_url(url):
     p = urllib.parse.urlparse(url).path
     p = re.sub(r"/s\d+x\d+/", "/", p); p = re.sub(r"_(\d{2,4}|raw)(?=\.\w+$)", "", p)
     return re.sub(r"\.(jpe?g|png|gif|webp|pnj)$", "", p, flags=re.I)
-def tumblr_get(path, params):   # signed with your OAuth keys: your feed, who you follow, any blog
-    count_call(); url = f"{TUMBLR_BASE}/v2/{path}"; p = {k: str(v) for k, v in params.items()}
-    rq = urllib.request.Request(url + "?" + urllib.parse.urlencode(p), headers={**UA, "Authorization": oauth1("GET", url, p)})
-    return json.load(urllib.request.urlopen(rq, timeout=30))["response"]
-def tumblr_pub(path, params):   # public endpoints (tags) only need the consumer key
-    count_call(); url = f"{TUMBLR_BASE}/v2/{path}"; p = {k: str(v) for k, v in {**params, "api_key": TK[0]}.items()}
-    return json.load(urllib.request.urlopen(urllib.request.Request(url + "?" + urllib.parse.urlencode(p), headers=UA), timeout=30))["response"]
+def tumblr_get(path, params, retries=3):
+    """Signed OAuth call with short back-off on 429."""
+    count_call()
+    url = f"{TUMBLR_BASE}/v2/{path}"
+    p = {k: str(v) for k, v in params.items()}
+    for attempt in range(retries):
+        try:
+            rq = urllib.request.Request(url + "?" + urllib.parse.urlencode(p),
+                                        headers={**UA, "Authorization": oauth1("GET", url, p)})
+            return json.load(urllib.request.urlopen(rq, timeout=30))["response"]
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+def tumblr_pub(path, params, retries=3):
+    """Public endpoints (only need consumer key) with the same back-off."""
+    count_call()
+    url = f"{TUMBLR_BASE}/v2/{path}"
+    p = {k: str(v) for k, v in {**params, "api_key": TK[0]}.items()}
+    for attempt in range(retries):
+        try:
+            return json.load(urllib.request.urlopen(
+                urllib.request.Request(url + "?" + urllib.parse.urlencode(p), headers=UA), timeout=30))["response"]
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
 def list_following():
     names, off = [], 0
     while off < 3000:
@@ -198,72 +220,131 @@ def list_following():
         if len(bl) < 20: break
         off += 20
     return names
+def list_likes(max_pages=15):
+    """Recent liked photo posts (offset wall ~1000). Returns list of post objects."""
+    posts, off = [], 0
+    for _ in range(max_pages):
+        try:
+            batch = tumblr_get("user/likes", {"limit": 20, "offset": off}).get("liked_posts", [])
+        except urllib.error.HTTPError:
+            break
+        if not batch: break
+        posts.extend([p for p in batch if p.get("type") == "photo" or photo_urls(p)])
+        if len(batch) < 20: break
+        off += 20
+        if off >= 1000: break   # Tumblr likes offset wall
+    return posts
+def root_blog(po):
+    """Best original poster name for a post (for stemming)."""
+    name = (po.get("reblogged_root_name") or
+            po.get("reblogged_from_name") or
+            ((po.get("trail") or [{}])[-1].get("blog", {}) or {}).get("name") if po.get("trail") else None)
+    if name: return str(name).lower().strip()
+    return (po.get("blog_name") or (po.get("blog") or {}).get("name") or "").lower().strip() or None
 def items_from_posts(posts, lane):
     out = []
     for po in posts:
-        pid = str(po.get("id_string") or po.get("id")); root = str(po.get("reblogged_root_id") or pid)
+        pid = str(po.get("id_string") or po.get("id"))
+        root = str(po.get("reblogged_root_id") or pid)
+        blog = (po.get("blog_name") or (po.get("blog") or {}).get("name") or "").lower()
         for i, (full, small, w, h) in enumerate(photo_urls(po)):
-            out.append((sha(norm_url(full)), full, {"scan": small, "w": w, "h": h, "pid": pid, "root": root, "blog": po.get("blog_name", ""), "lane": lane,
-                                                    "rk": "r" + sha(f"{root}:{i}"), "old": sha(full)}))
+            out.append((sha(norm_url(full)), full, {
+                "scan": small, "w": w, "h": h, "pid": pid, "root": root,
+                "blog": blog, "lane": lane,
+                "rk": "r" + sha(f"{root}:{i}"), "old": sha(full),
+                "origin": root_blog(po)
+            }))
     return out
 def sources(u, cur, j):
-    """Yields (lane, items) one Tumblr page at a time and remembers where it stopped in `cur`:
-       1. newest posts of your feed until it reaches posts it already walked past
-       2. the archives of every blog you follow, page by page (offset cursor per blog)
-       3. optional discovery tags, paged backwards in time (before cursor)"""
-    top, first, off = cur.get("dash_top", 0), None, 0
-    while off < 260:
-        try: posts = tumblr_get("user/dashboard", {"limit": 20, "offset": off, "type": "photo", "reblog_info": "true"}).get("posts", [])
-        except urllib.error.HTTPError as e:
-            if off and e.code == 400: j["log"].append(f"feed: Tumblr ends the feed at offset {off}"); break
-            raise
-        if not posts: j["log"].append(f"feed: end of the feed window at offset {off}"); break
-        if first is None: first = int(posts[0]["id"])
-        fresh = [p for p in posts if int(p["id"]) > top]
-        j["log"].append(f"feed page {off // 20 + 1}: {len(posts)} posts, {len(fresh)} newer than the last completed walk")
-        if fresh: yield "feed", items_from_posts(fresh, "feed")
-        if len(fresh) < len(posts): break
-        off += 20
-    if first: cur["dash_top"] = max(top, first)      # only reached when the walk finished: an interrupted walk resumes next time
-    def blog_lane():
-        names = cur.get("blogs")
-        if not names or time.time() - cur.get("blogs_t", 0) > 86400:
-            try: names = list_following(); cur["blogs"], cur["blogs_t"] = names, time.time(); j["log"].append(f"following {len(names)} blogs")
+    """Stem model – live expansion during a scan.
+    Seeds: following list + recent likes + owner-configured seed blogs.
+    For every photo post we find, enqueue the original poster (root blog)
+    and keep expanding until page / blog budget is spent.
+    """
+    MAX_BLOGS = int(kget("_cfg", "max_blogs", 40) or 40)
+    MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 2) or 2)
+    MAX_TOTAL_PAGES = 60
+
+    visited = set(cur.get("visited", []))
+    queue = list(cur.get("queue", []))
+    boff = cur.setdefault("boff", {})
+
+    # build initial seeds (only once per scan)
+    if not queue and not visited:
+        seeds = []
+        for s in kget("_cfg", "seeds", []) or []:
+            s = str(s).lower().strip().replace(".tumblr.com", "")
+            if s and s not in seeds: seeds.append(s)
+        try:
+            following = list_following()
+            j["log"].append(f"following {len(following)} blogs")
+            for n in following:
+                n = n.lower()
+                if n and n not in seeds: seeds.append(n)
+        except Exception as e:
+            j["log"].append(f"following failed: {e}")
+        try:
+            liked = list_likes(max_pages=10)
+            j["log"].append(f"likes: {len(liked)} photo posts")
+            for po in liked:
+                origin = root_blog(po)
+                if origin and origin not in seeds: seeds.append(origin)
+                items = items_from_posts([po], "likes")
+                if items: yield "likes", items
+        except Exception as e:
+            j["log"].append(f"likes failed: {e}")
+
+        random.shuffle(seeds)
+        queue = seeds[:MAX_BLOGS * 2]
+        j["log"].append(f"stem seeds: {len(queue)} blogs")
+        cur["queue"] = queue
+        cur["visited"] = list(visited)
+
+    pages_done = 0
+    while queue and len(visited) < MAX_BLOGS and pages_done < MAX_TOTAL_PAGES:
+        name = queue.pop(0)
+        if not name or name in visited: continue
+        visited.add(name)
+        cur["visited"] = list(visited)
+        cur["queue"] = queue
+
+        for page in range(MAX_PAGES_PER_BLOG):
+            off = boff.get(name, 0)
+            try:
+                posts = tumblr_get(
+                    f"blog/{name}.tumblr.com/posts/photo",
+                    {"limit": 20, "offset": off, "reblog_info": "true"}
+                ).get("posts", [])
             except urllib.error.HTTPError as e:
                 if e.code == 429: raise
-                names = names or []
-        boff = cur.setdefault("boff", {}); bend = set(cur.get("bend", [])); tries = streak = 0
-        while names and len(bend) < len(names) and tries < 300:
-            name = names[cur.get("bi", 0) % len(names)]; tries += 1
-            if name in bend: cur["bi"] = cur.get("bi", 0) + 1; continue
-            try: posts = tumblr_get(f"blog/{name}.tumblr.com/posts/photo", {"limit": 20, "offset": boff.get(name, 0), "reblog_info": "true"}).get("posts", [])
-            except urllib.error.HTTPError as e:
-                if e.code == 429: raise
+                j["log"].append(f"blog {name}: error {e.code}")
                 posts = []
-            if not posts: bend.add(name); cur["bend"] = sorted(bend); cur["bi"] = cur.get("bi", 0) + 1; streak = 0; continue
-            j["log"].append(f"blog {name}: posts {boff.get(name, 0)}-{boff.get(name, 0) + len(posts)}"); boff[name] = boff.get(name, 0) + len(posts)
-            j["last_new"] = None; yield "blogs", items_from_posts(posts, "blogs")
-            if j.get("last_new") == 0 and streak < 3: streak += 1      # nothing new on that page: dig deeper in the same blog
-            else: streak = 0; cur["bi"] = cur.get("bi", 0) + 1
-    def tag_lane():
-        tg = kget("_cfg", "tags", []); tcur = cur.setdefault("tags", {}); ended = set()
-        while tg and len(ended) < len(tg):
-            for t in tg:
-                if t in ended: continue
-                before = tcur.get(t) or int(time.time())
-                try: posts = tumblr_pub("tagged", {"tag": t, "limit": 20, "before": before})
-                except urllib.error.HTTPError as e:
-                    if e.code == 429: raise
-                    posts = []
-                ts = [p["timestamp"] for p in posts if "timestamp" in p]
-                if not ts or min(ts) >= before: ended.add(t); continue
-                tcur[t] = min(ts); j["log"].append(f"tag {t}: {len(posts)} posts before {before}")
-                yield "tags", items_from_posts([p for p in posts if p.get("type") == "photo"], "tags")
-    lanes = [blog_lane()] + ([tag_lane()] if kget("_cfg", "tags", []) else [])
-    while lanes:
-        for ln in list(lanes):
-            try: yield next(ln)
-            except StopIteration: lanes.remove(ln)
+            if not posts:
+                j["log"].append(f"blog {name}: end at offset {off}")
+                break
+
+            j["log"].append(f"blog {name}: page {page+1} offset {off} → {len(posts)} posts")
+            boff[name] = off + len(posts)
+            pages_done += 1
+            j["pages"] = pages_done
+
+            items = items_from_posts(posts, "stem")
+            if items:
+                yield "stem", items
+
+            for po in posts:
+                origin = root_blog(po)
+                if (origin and origin not in visited and origin not in queue
+                        and len(visited) + len(queue) < MAX_BLOGS * 2):
+                    queue.append(origin)
+                    j["log"].append(f"stem → {origin}")
+
+            if pages_done >= MAX_TOTAL_PAGES:
+                break
+
+        cur["boff"] = boff
+        cur["queue"] = queue
+        cur["visited"] = list(visited)
 def demo_posts(u):
     old = q("select fp from seen where u=? limit 300", u); out = []
     for _ in range(12):
