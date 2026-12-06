@@ -612,7 +612,8 @@ def scan_status(h, s, b, qs):
     items = list(j["items"])
     d = {"state": j.get("state", "done"), "total": j.get("total", len(items)), "done": j.get("done", len(items)), "items": items, "dupes": j.get("dupes", 0),
          "like": j.get("like", 0), "calls": j.get("calls", 0), "by": dict(j.get("by", {})), "rejected": list(j.get("rejected", []))[:120], "scanned": j.get("scanned", len(items)),
-         "failed": j.get("failed", 0), "src": j.get("src", {}), "note": j.get("note", ""), "error": j.get("error", "")}
+         "failed": j.get("failed", 0), "src": j.get("src", {}), "note": j.get("note", ""), "error": j.get("error", ""),
+         "log": list(j.get("log", []))[-80:], "pages": j.get("pages", 0), "trace": list(j.get("trace", []))[-40:]}
     d["seen"] = seen; d["engine"] = ENGINE if LIVE else "demo"
     if jobs.get(u) and d["state"] == "done": d["marked"] = list(jobs[u].get("marked", [])); d["cursor"] = kget(u, "cur", {})
     return d

@@ -130,6 +130,7 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
 @keyframes drift{50%{transform:scale(1.06) translateX(-2%)}}
 .tile.gif canvas{animation:drift 1.4s steps(4) infinite}
 .tile{cursor:pointer}
+.tile.on{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 55%,transparent)}
 .tile .sv{position:absolute;right:8px;top:8px;width:30px;height:30px;border-radius:50%;border:0;background:rgba(0,0,0,.65);color:#fff;font-size:15px;padding:0;backdrop-filter:blur(6px);transition:background .2s}
 .tile .sv:hover{background:var(--accent);color:var(--on)}
 .tile .act{text-transform:none}
@@ -235,7 +236,13 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
   <div class="scan" id="scan"><div class="prog"><i id="sp"></i></div></div>
   <p class="empty" id="st">Tap Scan feed to start.</p>
   <p class="empty" id="eng"></p>
+  <details class="rep" id="scanLog" hidden><summary id="scanLogS">Live log</summary><pre class="pre" id="scanLogB" style="max-height:220px;overflow:auto;font-size:12px;margin:8px 0 0"></pre></details>
   <details class="rep" id="rep" hidden><summary id="repS"></summary><div class="repb" id="repB"></div><div class="repg" id="repG"></div></details>
+  <div class="bar" id="rejBar" hidden style="margin:0 0 12px">
+    <button class="btn" id="rejMode">Select to reject</button>
+    <button class="btn main" id="rejApply" hidden>Reject selected (<span id="rejN">0</span>)</button>
+    <button class="btn" id="rejCancel" hidden>Cancel</button>
+  </div>
   <div class="seg" id="seg" role="radiogroup" aria-label="Category">
     <button role="radio" aria-checked="false" data-c="male">Male<b id="n_male">0</b></button>
     <button role="radio" aria-checked="false" data-c="female">Female<b id="n_female">0</b></button>
@@ -767,20 +774,68 @@ function mkTile(it,btn){
     const x=document.createElement('button');x.className='sv';x.style.right='42px';x.textContent='\u2715';x.title='AI was wrong — should reject';x.setAttribute('aria-label','Mark should reject');
     x.onclick=e=>{e.stopPropagation();sendFb(it.id,'reject','kept',it.reason||'')};t.append(x)
   }
-  const open=()=>{sel=it;loadEditor();go('edit')};t.onclick=open;t.onkeydown=e=>{if(e.key==='Enter')open()};return t}
+  t.dataset.id=it.id||'';
+  const open=()=>{
+    if(rejMode){
+      if(rejSet.has(it.id))rejSet.delete(it.id);else rejSet.add(it.id);
+      syncRejBar();return;
+    }
+    sel=it;loadEditor();go('edit');
+  };
+  t.onclick=open;t.onkeydown=e=>{if(e.key==='Enter')open()};return t}
 function draw(){
   const g=$('#grid');g.innerHTML='';const v=visible();v.forEach(it=>g.append(mkTile(it,{t:'\u2661',l:'Save to folder',f:x=>openSheet([x])})));applyBatch();
+  syncRejBar();
   const lb=NAME[cat]+(tagSel.size?' ('+[...tagSel].join(', ')+')':'');
-  $('#st').textContent=!items.length?'Tap Scan feed to start.':v.length?'Showing '+v.length+' '+lb+' out of '+items.length+' kept.':'Nothing '+lb+' in this scan. Try another category or scan again.'}
-function fin(err){busy=false;$('#seg').classList.remove('busy');$('#find').disabled=false;$('#find').textContent='Scan feed';$('#scan').classList.remove('on');counts();draw();if(err)$('#st').textContent=err}
+  $('#st').textContent=!items.length?'Tap Scan feed to start.':v.length?'Showing '+v.length+' '+lb+' out of '+items.length+' kept.':'Nothing '+lb+' in this scan. Try another category or scan again.';
+  $('#rejBar').hidden=!items.length;
+}
+function showLog(d){
+  const el=$('#scanLog'), box=$('#scanLogB'), sum=$('#scanLogS');
+  if(!el)return;
+  const lines=[];
+  if(d.error) lines.push('ERROR: '+d.error);
+  if(d.note) lines.push('NOTE: '+d.note);
+  if(d.failed) lines.push('Failed checks: '+d.failed);
+  if(d.pages!=null) lines.push('Pages walked: '+d.pages+(d.calls!=null?' · Tumblr calls: '+d.calls:''));
+  (d.log||[]).forEach(x=>lines.push(String(x)));
+  (d.trace||[]).slice(-25).forEach(t=>{
+    if(t&&typeof t==='object') lines.push((t.act||t.event||'evt')+' '+(t.blog||'')+' '+(t.id||t.fp||''));
+    else if(t) lines.push(String(t));
+  });
+  if(!lines.length){el.hidden=true;return}
+  el.hidden=false;
+  sum.textContent=(d.state==='running'?'Live log':'Scan log')+' · '+lines.length+' lines';
+  box.textContent=lines.join('\n');
+  box.scrollTop=box.scrollHeight;
+}
+function fin(err){busy=false;$('#seg').classList.remove('busy');$('#find').disabled=false;$('#find').textContent='Scan feed';$('#scan').classList.remove('on');counts();draw();if(err)$('#st').textContent=err;$('#rejBar').hidden=!items.length}
 async function poll(){let d;try{d=await api('scan')}catch(e){return fin(e.message)}
-  items=d.items;dupes=d.dupes;skipInfo=d;setSeen(d.seen);engineNote(d);report(d);if(d.state!=='running'&&d.marked)mergeSeen(d.marked);if(d.state!=='running'&&d.cursor)saveCur(d.cursor);counts();$('#sp').style.width=(d.total?Math.min(d.done/d.total,1)*100:2)+'%';
-  if(d.state==='running'){$('#st').textContent='Kept '+d.done+' of '+d.total+' \u00b7 checked '+(d.scanned||0)+'\u2026';setTimeout(poll,700)}else fin(d.state==='error'?d.error:'')}
-async function scan(){if(busy)return;busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#find').textContent='Scanning\u2026';items=[];counts();$('#grid').innerHTML='';$('#scan').classList.add('on');$('#sp').style.width='2%';$('#st').textContent='Starting\u2026';
+  items=d.items;dupes=d.dupes;skipInfo=d;setSeen(d.seen);engineNote(d);report(d);showLog(d);if(d.state!=='running'&&d.marked)mergeSeen(d.marked);if(d.state!=='running'&&d.cursor)saveCur(d.cursor);counts();$('#sp').style.width=(d.total?Math.min(d.done/d.total,1)*100:2)+'%';
+  if(d.state==='running'){$('#st').textContent='Kept '+d.done+' of '+d.total+' · checked '+(d.scanned||0)+'…'+(d.failed?' · fails '+d.failed:'');setTimeout(poll,700)}else fin(d.state==='error'?d.error:'')}
+async function scan(){if(busy)return;busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#find').textContent='Scanning…';items=[];counts();$('#grid').innerHTML='';$('#scan').classList.add('on');$('#sp').style.width='2%';$('#st').textContent='Starting…';$('#scanLog').hidden=true;$('#rejBar').hidden=true;rejMode=false;rejSet.clear();syncRejBar();
   try{await api('scan','POST',{n:scanN,blocker,seen:blocker?loadSeen():[],cursor:loadCur()});poll()}catch(e){fin(e.message)}}
 function engineNote(d){$('#eng').textContent=!MOCK&&d.engine==='basic'?'No AI key is set, so nothing can be sorted. Add GEMINI_API_KEY in Render.':''}
-async function restore(){try{const d=await api('scan');setSeen(d.seen);engineNote(d);if(d.state==='running'){busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#scan').classList.add('on');poll()}else{items=d.items;dupes=d.dupes;skipInfo=d;report(d);counts();draw()}}catch(e){}}
+async function restore(){try{const d=await api('scan');setSeen(d.seen);engineNote(d);if(d.state==='running'){busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#scan').classList.add('on');poll()}else{items=d.items;dupes=d.dupes;skipInfo=d;report(d);showLog(d);counts();draw();$('#rejBar').hidden=!items.length}}catch(e){}}
 $('#find').onclick=scan;
+let rejMode=false,rejSet=new Set();
+function syncRejBar(){
+  $('#rejApply').hidden=!rejMode;$('#rejCancel').hidden=!rejMode;
+  $('#rejMode').textContent=rejMode?'Selecting…':'Select to reject';
+  $('#rejN').textContent=String(rejSet.size);
+  $$('.tile').forEach(t=>{t.classList.toggle('on',rejMode&&rejSet.has(t.dataset.id));});
+}
+$('#rejMode').onclick=()=>{rejMode=true;rejSet.clear();syncRejBar();toast('Tap photos to select, then Reject selected')};
+$('#rejCancel').onclick=()=>{rejMode=false;rejSet.clear();syncRejBar()};
+$('#rejApply').onclick=async()=>{
+  if(!rejSet.size)return toast('Select at least one photo');
+  const ids=[...rejSet];
+  for(const id of ids){try{await api('feedback','POST',{id,want:'reject',was:'kept',why:'',reason:'batch reject'})}catch(e){}}
+  items=items.filter(i=>!rejSet.has(i.id));
+  rejMode=false;rejSet.clear();syncRejBar();draw();counts();
+  toast('Rejected '+ids.length+' · taught AI');
+};
+
 $$('#nsel .chip').forEach(b=>b.onclick=()=>{scanN=+b.textContent;$$('#nsel .chip').forEach(o=>o.setAttribute('aria-pressed',o===b))});
 $$('#seg button').forEach(b=>b.onclick=()=>{cat=b.dataset.c;$$('#seg button').forEach(o=>o.setAttribute('aria-checked',o===b));draw()});
 $$('#tags .chip').forEach(b=>b.onclick=()=>{const t=b.dataset.tag;tagSel.has(t)?tagSel.delete(t):tagSel.add(t);b.setAttribute('aria-pressed',tagSel.has(t));$('#warn').classList.toggle('on',tagSel.has('blood'));counts();draw()});
