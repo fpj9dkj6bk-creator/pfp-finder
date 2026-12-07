@@ -241,6 +241,20 @@ def root_blog(po):
             ((po.get("trail") or [{}])[-1].get("blog", {}) or {}).get("name") if po.get("trail") else None)
     if name: return str(name).lower().strip()
     return (po.get("blog_name") or (po.get("blog") or {}).get("name") or "").lower().strip() or None
+
+def bad_blog_name(name):
+    """Skip deactivated / empty / nonsense blog names."""
+    if not name:
+        return True
+    n = str(name).lower().strip()
+    if not n:
+        return True
+    if "deactivated" in n:
+        return True
+    if n in ("undefined", "null", "none", "blog", "www"):
+        return True
+    return False
+
 def items_from_posts(posts, lane):
     out = []
     for po in posts:
@@ -277,7 +291,7 @@ def sources(u, cur, j):
         seeds = []
         for s in PRIORITY:
             s = s.lower().strip().replace(".tumblr.com", "")
-            if s and s not in seeds:
+            if s and s not in seeds and not bad_blog_name(s):
                 seeds.append(s)
         for s in kget("_cfg", "seeds", []) or []:
             s = str(s).lower().strip().replace(".tumblr.com", "")
@@ -288,7 +302,7 @@ def sources(u, cur, j):
             j["log"].append(f"following {len(following)} blogs")
             for n in following:
                 n = n.lower()
-                if n and n not in seeds:
+                if n and n not in seeds and not bad_blog_name(n):
                     seeds.append(n)
         except Exception as e:
             j["log"].append(f"following failed: {e}")
@@ -297,7 +311,7 @@ def sources(u, cur, j):
             j["log"].append(f"likes: {len(liked)} photo posts")
             for po in liked:
                 origin = root_blog(po)
-                if origin and origin not in seeds:
+                if origin and origin not in seeds and not bad_blog_name(origin):
                     seeds.append(origin)
                 items = items_from_posts([po], "likes")
                 if items:
@@ -318,7 +332,7 @@ def sources(u, cur, j):
     while len(visited) < MAX_BLOGS and pages_done < MAX_TOTAL_PAGES:
         while j.get("expand"):
             origin = j["expand"].pop(0)
-            if origin and origin not in visited and origin not in queue:
+            if origin and not bad_blog_name(origin) and origin not in j.get("skip_blogs", set()) and origin not in visited and origin not in queue:
                 # insert at a random early position so stem stays productive but order stays mixed
                 pos = random.randint(0, min(5, len(queue)))
                 queue.insert(pos, origin)
@@ -341,7 +355,11 @@ def sources(u, cur, j):
             break
 
         name = queue.pop(0)
-        if not name or name in visited:
+        if not name or name in visited or bad_blog_name(name) or name in j.get("skip_blogs", set()):
+            if name and bad_blog_name(name):
+                j["log"].append(f"skip deactivated/bad blog: {name}")
+            elif name and name in j.get("skip_blogs", set()):
+                j["log"].append(f"skip low-quality blog: {name}")
             continue
         visited.add(name)
         cur["visited"] = list(visited)
@@ -357,6 +375,12 @@ def sources(u, cur, j):
             except urllib.error.HTTPError as e:
                 if e.code == 429:
                     raise
+                # 404 / 410 = deleted or gone — skip this blog for good
+                if e.code in (404, 410):
+                    j["log"].append(f"blog {name}: deleted/gone ({e.code}) — skip")
+                    visited.add(name)
+                    posts = []
+                    break
                 j["log"].append(f"blog {name}: error {e.code}")
                 posts = []
             if not posts:
@@ -516,10 +540,16 @@ def dhash(d):
         return b
     except Exception: return None
 def fetch_img(x):
-    try:
-        raw = urllib.request.urlopen(urllib.request.Request(x[1], headers=UA), timeout=30).read(8_000_000)
-        return x[0], prep(raw), dhash(raw)
-    except Exception: return x[0], None, None
+    for attempt in range(2):
+        try:
+            raw = urllib.request.urlopen(urllib.request.Request(x[1], headers=UA), timeout=25).read(8_000_000)
+            return x[0], prep(raw), dhash(raw)
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.4)
+                continue
+            return x[0], None, None
+    return x[0], None, None
 def gem_group(items):   # items: [(fp, (bytes, mime))], one request for up to GROUP images
     got = list(items)  # prep() already converts GIF → JPEG first frame when Pillow is available
     if not got: return {}
@@ -556,7 +586,7 @@ def classify_chunk(chunk, metas, hashes, blocker):
                 hashes.append(h)
             ready.append((fp, pk))
         if ready and GEMINI_KEY:
-            with ThreadPoolExecutor(3) as ex:
+            with ThreadPoolExecutor(2) as ex:
                 for r_ in ex.map(gem_safe, [ready[i:i + GROUP] for i in range(0, len(ready), GROUP)]): res.update(r_)
     return res, hv, like
 
@@ -567,6 +597,24 @@ def is_gif(url): return url.lower().split("?")[0].endswith(".gif") or (url.start
 def demo_sources(u, j):
     for _ in range(60):
         yield "feed", [(fp, url, {"rk": "r" + fp, "old": fp, "lane": "feed", "pid": "demo", "root": "demo", "blog": "demo"}) for fp, url in demo_posts(u)]
+
+def note_blog_outcome(j, meta, kind):
+    """Track first-page quality per blog. If first ~20 checked are mostly rejects, skip the blog."""
+    blog = (meta.get("blog") or "").lower().strip()
+    if not blog:
+        return
+    st = j.setdefault("blog_stats", {}).setdefault(blog, {"checked": 0, "rejected": 0, "kept": 0})
+    if kind == "kept":
+        st["checked"] += 1
+        st["kept"] += 1
+    elif kind == "rejected":
+        st["checked"] += 1
+        st["rejected"] += 1
+    # After ~20 judged images, if 7+ rejected → dump the blog (no more pages, no stem)
+    if st["checked"] >= 16 and st["rejected"] >= 7 and blog not in j.get("skip_blogs", set()):
+        j.setdefault("skip_blogs", set()).add(blog)
+        j["log"].append(f"blog {blog}: low quality ({st['rejected']}/{st['checked']} rejected) — skip rest + no stem")
+
 def scan_start(h, s, b, qs):
     u = s["u"]; n = min(100, max(1, int(b.get("n") or 25))); blocker = bool(b.get("blocker", True))
     if LIVE and not GEMINI_KEY: raise ValueError("Add your free Google key (GEMINI_API_KEY) in Render to turn on scanning.")
@@ -575,7 +623,8 @@ def scan_start(h, s, b, qs):
     cc = b.get("cursor")
     if isinstance(cc, dict) and not kget(u, "cur") and len(json.dumps(cc)) < 60000: kset(u, "cur", cc)   # ...and where it stopped reading Tumblr
     jobs[u] = {"state": "running", "total": n, "done": 0, "scanned": 0, "failed": 0, "like": 0, "pages": 0, "by": {k: 0 for k in WHYS}, "rejected": [], "items": [],
-               "marked": [], "dupes": 0, "error": "", "note": "", "src": {}, "log": [], "trace": [], "last_new": None, "expand": []}
+               "marked": [], "dupes": 0, "error": "", "note": "", "src": {}, "log": [], "trace": [], "last_new": None, "expand": [],
+               "skip_blogs": set(), "blog_stats": {}}
     threading.Thread(target=scan_run, args=(u, n, blocker), daemon=True).start(); return {"ok": True}
 def scan_run(u, n, blocker):
     j = jobs[u]; fit_min = num(kget("_cfg", "fit", 50), 50); metas, got, t0 = {}, set(), time.time()
@@ -611,11 +660,14 @@ def scan_run(u, n, blocker):
                     mark(fp, meta, hv.get(fp)); run("insert or replace into imgs values(?,?)", fp, url); j["scanned"] += 1
                     if r.get("skip") or r.get("minor"): j["by"]["safety"] += 1; trace(meta, fp, "safety"); continue
                     why = r["verdict"] if r["verdict"] != "keep" else ("offstyle" if r["fit"] is not None and r["fit"] < fit_min else None)
-                    if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); trace(meta, fp, "filtered:" + why); continue
+                    if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); trace(meta, fp, "filtered:" + why); note_blog_outcome(j, meta, "rejected"); continue
                     for k in ("verdict", "minor"): r.pop(k, None)
                     r.update(id=fp, gif=is_gif(url), pid=meta.get("pid", ""), blog=meta.get("blog", "")); j["items"].append(r); j["done"] += 1; st["kept"] += 1; trace(meta, fp, "kept")
+                    note_blog_outcome(j, meta, "kept")
                     # Expand only from solid keepers. Track which blogs actually produce keeps.
                     origin = (meta.get("origin") or meta.get("blog") or "").lower().strip()
+                    if origin in j.get("skip_blogs", set()):
+                        origin = ""  # do not stem from dumped blogs
                     fit = r.get("fit") or 0
                     under = j["done"] < n
                     fit_gate = 65 if under else 72
@@ -623,7 +675,7 @@ def scan_run(u, n, blocker):
                     blog_keeps = j.setdefault("blog_keeps", {})
                     if origin:
                         blog_keeps[origin] = blog_keeps.get(origin, 0) + 1
-                    if origin and fit >= fit_gate:
+                    if origin and not bad_blog_name(origin) and fit >= fit_gate:
                         exp_n = j.setdefault("expand_count", 0)
                         if exp_n < exp_cap:
                             # proven blogs (2+ keeps) go to front of expand list
