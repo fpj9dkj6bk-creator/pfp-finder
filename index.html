@@ -360,6 +360,15 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
       <div class="bar"><button class="btn main" id="fbImprove">Apply feedback to rules</button><button class="btn" id="fbRefresh">Refresh</button></div>
       <div id="fbList" style="margin-top:10px;font-size:13px;color:var(--mute)"></div>
     </div>
+    <div class="card" style="margin-top:14px">
+      <h2>Reject checker / training pack</h2>
+      <p class="empty" style="min-height:0">After a scan, mark wrong keeps with ✕ and wrong rejects with ✓ on the Feed. Then copy a pack and paste it back here (or to chat) so the filter can be improved.</p>
+      <div class="bar">
+        <button class="btn main" id="trainExport">Copy training pack</button>
+        <button class="btn" id="trainClearFb">Clear feedback history</button>
+      </div>
+      <pre class="pre" id="trainPack" style="max-height:220px;overflow:auto;margin-top:10px;display:none"></pre>
+    </div>
   </div>
   <div class="op" id="op_ke"><div class="card"><h2>License keys</h2><div><div class="lbl">Key manager</div>
         <div class="chips" data-g id="dur"><button class="chip" aria-pressed="false">7 days</button><button class="chip" aria-pressed="true">30 days</button><button class="chip" aria-pressed="false">Lifetime</button></div>
@@ -699,6 +708,29 @@ $('#refFile').onchange=async e=>{
 $('#refSave').onclick=async()=>{try{await api('admin/refs','PUT',{refs:refCache});toast('Saved '+refCache.length+' references')}catch(e){toast(e.message)}};
 $('#fbRefresh').onclick=loadTrain;
 $('#fbImprove').onclick=async()=>{try{const d=await api('admin/improve','POST',{});if(d.rules)$('#rules').value=d.rules;toast(d.added?'Rules updated from feedback':'Nothing new to add');loadTrain()}catch(e){toast(e.message)}};
+$('#trainExport').onclick=async()=>{
+  try{
+    const d=await api('admin/export-train');
+    const t=d.text||'';
+    const el=$('#trainPack');
+    el.style.display='block';
+    el.textContent=t;
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(t);
+      toast('Training pack copied');
+    }else{
+      toast('Pack shown below — select and copy');
+    }
+  }catch(e){toast(e.message)}
+};
+$('#trainClearFb').onclick=async()=>{
+  if(!confirm('Clear all feedback marks? This does not clear seen images.'))return;
+  try{
+    await api('admin/clear-feedback','POST',{});
+    toast('Feedback cleared');
+    loadTrain();
+  }catch(e){toast(e.message)}
+};
 $$('#itabs .chip').forEach(b=>b.onclick=()=>{$$('#itabs .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));$$('#info .op').forEach(x=>x.classList.toggle('on',x.id==='info_'+b.dataset.i))});
 $$('#afil .chip').forEach(b=>b.onclick=()=>{ofil=b.dataset.f;$$('#afil .chip').forEach(o=>o.setAttribute('aria-pressed',o===b));drawActs()});
 $('#live').onclick=e=>{const on=e.currentTarget.getAttribute('aria-pressed')!=='true';e.currentTarget.setAttribute('aria-pressed',on);clearInterval(liveT);if(on)liveT=setInterval(loadOwner,3000)};

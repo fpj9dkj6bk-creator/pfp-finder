@@ -262,8 +262,8 @@ def sources(u, cur, j):
     Expansion only from blogs that produced a KEEPER (no random drift).
     """
     MAX_BLOGS = int(kget("_cfg", "max_blogs", 100) or 100)
-    MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 3) or 3)
-    MAX_TOTAL_PAGES = int(kget("_cfg", "max_total_pages", 150) or 150)
+    MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 4) or 4)
+    MAX_TOTAL_PAGES = int(kget("_cfg", "max_total_pages", 220) or 220)
 
     PRIORITY = ["irrrronfi4", "pukinguts", "01craner", "iamfetish6666666", "caughtmasterdebating"]
 
@@ -325,6 +325,18 @@ def sources(u, cur, j):
                 j["log"].append(f"stem keep → {origin}")
 
         if not queue:
+            # Still under target? Re-queue priority blogs for deeper pages instead of dying early
+            if j.get("done", 0) < j.get("total", 25):
+                for s in PRIORITY:
+                    if s not in visited or boff.get(s, 0) < 80:
+                        if s not in queue:
+                            queue.append(s)
+                            if s in visited:
+                                visited.discard(s)  # allow another pass for deeper pages
+                if queue:
+                    j["log"].append(f"re-queued priority blogs for deeper pass ({len(queue)})")
+                    cur["queue"] = queue
+                    continue
             j["log"].append("queue empty — stopping stem")
             break
 
@@ -509,7 +521,7 @@ def fetch_img(x):
         return x[0], prep(raw), dhash(raw)
     except Exception: return x[0], None, None
 def gem_group(items):   # items: [(fp, (bytes, mime))], one request for up to GROUP images
-    got = [g for g in items if g[1][1] != "image/gif"]
+    got = list(items)  # prep() already converts GIF → JPEG first frame when Pillow is available
     if not got: return {}
     parts = [{"text": prompt(len(got))}]
     for k, (fp, (d, mt)) in enumerate(got, 1): parts += [{"text": f"Image {k}:"}, {"inline_data": {"mime_type": mt, "data": base64.b64encode(d).decode()}}]
@@ -556,7 +568,7 @@ def demo_sources(u, j):
     for _ in range(60):
         yield "feed", [(fp, url, {"rk": "r" + fp, "old": fp, "lane": "feed", "pid": "demo", "root": "demo", "blog": "demo"}) for fp, url in demo_posts(u)]
 def scan_start(h, s, b, qs):
-    u = s["u"]; n = min(100, max(10, int(b.get("n") or 100))); blocker = bool(b.get("blocker", True))
+    u = s["u"]; n = min(100, max(1, int(b.get("n") or 25))); blocker = bool(b.get("blocker", True))
     if LIVE and not GEMINI_KEY: raise ValueError("Add your free Google key (GEMINI_API_KEY) in Render to turn on scanning.")
     if jobs.get(u, {}).get("state") == "running": raise ValueError("A scan is already running.")
     seen_merge(u, b.get("seen") or [])   # the browser re-sends what it remembers, so a wiped server still knows
@@ -602,18 +614,32 @@ def scan_run(u, n, blocker):
                     if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); trace(meta, fp, "filtered:" + why); continue
                     for k in ("verdict", "minor"): r.pop(k, None)
                     r.update(id=fp, gif=is_gif(url), pid=meta.get("pid", ""), blog=meta.get("blog", "")); j["items"].append(r); j["done"] += 1; st["kept"] += 1; trace(meta, fp, "kept")
-                    # only expand from strong keepers (high fit) and cap new blogs per scan
-                    # this stops the stem from flooding into random low-quality object accounts
+                    # Expand only from solid keepers. Track which blogs actually produce keeps.
                     origin = (meta.get("origin") or meta.get("blog") or "").lower().strip()
                     fit = r.get("fit") or 0
-                    if origin and fit >= 75:
+                    under = j["done"] < n
+                    fit_gate = 65 if under else 72
+                    exp_cap = 40 if under else 20
+                    blog_keeps = j.setdefault("blog_keeps", {})
+                    if origin:
+                        blog_keeps[origin] = blog_keeps.get(origin, 0) + 1
+                    if origin and fit >= fit_gate:
                         exp_n = j.setdefault("expand_count", 0)
-                        if exp_n < 20:
-                            j.setdefault("expand", []).append(origin)
+                        if exp_n < exp_cap:
+                            # proven blogs (2+ keeps) go to front of expand list
+                            if blog_keeps.get(origin, 0) >= 2:
+                                j.setdefault("expand", []).insert(0, origin)
+                            else:
+                                j.setdefault("expand", []).append(origin)
                             j["expand_count"] = exp_n + 1
             if _daily[0] > t0: j["note"] = "Google's daily free limit is used up. Try again tomorrow."; broke = True; break
-            if j["failed"] >= 16 and j["failed"] > j["scanned"]: j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; broke = True; break
-            if j["done"] >= n or j["scanned"] + j["failed"] >= 2 * n or j["pages"] >= 150: broke = True; break
+            if j["failed"] >= 40 and j["failed"] > j["scanned"] * 0.7: j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; broke = True; break
+            # Keep going until we hit the requested keep count (or hard safety limits)
+            if j["done"] >= n:
+                broke = True; break
+            # Only bail early on hard limits, not on "scanned a lot but filtered most"
+            if j["pages"] >= 220 or (j["failed"] >= 30 and j["failed"] > j["scanned"] * 0.6):
+                broke = True; break
     except urllib.error.HTTPError as e:
         err = ("Tumblr said no. Check the four Tumblr keys in Render." if e.code in (401, 403) else
                "Tumblr rate limit reached. Try again in a few minutes." if e.code == 429 else f"Couldn't read your feed (error {e.code}).")
@@ -780,10 +806,63 @@ def adm_improve(h, s, b, qs):
     if good: lines.append("Prefer keep when similar to recent owner-approved shots (blood, hoods, prop weapons, grain, captivity mood).")
     if bad: lines.append("Reject polished, bright, ordinary selfies, and anything the owner recently marked reject.")
     blob = " ".join(lines)
-    old = kget("_cfg", "rules", "") or ""
-    if blob and blob not in old:
-        kset("_cfg", "rules", (old + " " + blob).strip()[:1500])
+    oldr = kget("_cfg", "rules", "") or ""
+    if blob and blob not in oldr:
+        kset("_cfg", "rules", (oldr + " " + blob).strip()[:1500])
     return {"ok": True, "rules": kget("_cfg", "rules", ""), "added": blob}
+
+def adm_clear_feedback(h, s, b, qs):
+    kset("_cfg", "feedback", [])
+    return {"ok": True, "n": 0}
+
+def adm_export_train(h, s, b, qs):
+    """Build a pasteable training pack from rejects + owner corrections.
+    Owner copies this and sends it back so the filter can be improved."""
+    fb = kget("_cfg", "feedback", [])[-60:]
+    scan = kget(s["u"] if s and s.get("u") != "owner" else "owner", "scan", {}) or {}
+    # fall back to any recent user scan rejected list stored under owner traces is complex;
+    # use global feedback + last scan on this session user if present
+    rejected = list((scan or {}).get("rejected") or [])[:40]
+    by = dict((scan or {}).get("by") or {})
+    rules = (kget("_cfg", "rules", "") or "")[:500]
+    good = [x for x in fb if x.get("want") == "keep"]
+    bad = [x for x in fb if x.get("want") == "reject"]
+    lines = []
+    lines.append("=== MORGUE FEED TRAINING PACK ===")
+    lines.append("Paste this whole block back to improve the scanner.")
+    lines.append("")
+    lines.append("--- FILTER COUNTS (last scan) ---")
+    if by:
+        for k, v in sorted(by.items(), key=lambda kv: -kv[1]):
+            lines.append(f"{k}: {v}")
+    else:
+        lines.append("(no last-scan counts)")
+    lines.append("")
+    lines.append("--- AI REJECTED (sample) ---")
+    if rejected:
+        for r in rejected[:30]:
+            lines.append(f"id={r.get('id','')} why={r.get('why','')}")
+    else:
+        lines.append("(none in last scan cache)")
+    lines.append("")
+    lines.append("--- OWNER CORRECTIONS ---")
+    lines.append(f"should-keep (AI was wrong to reject/filter): {len(good)}")
+    for g in good[-20:]:
+        lines.append(f"KEEP id={g.get('id','')} was={g.get('was','')} why={g.get('why','')} note={g.get('reason','')}")
+    lines.append(f"should-reject (AI was wrong to keep): {len(bad)}")
+    for b_ in bad[-20:]:
+        lines.append(f"REJECT id={b_.get('id','')} was={b_.get('was','')} why={b_.get('why','')} note={b_.get('reason','')}")
+    lines.append("")
+    lines.append("--- CURRENT EXTRA RULES ---")
+    lines.append(rules or "(none)")
+    lines.append("")
+    lines.append("--- OWNER NOTES (edit before sending) ---")
+    lines.append("Too much: ")
+    lines.append("Want more of: ")
+    lines.append("Never want: ")
+    lines.append("=== END PACK ===")
+    text = chr(10).join(lines)
+    return {"text": text, "n_feedback": len(fb), "n_rejected": len(rejected), "by": by}
 def adm_trace(h, s, b, qs):
     u = qs.get("u", ["owner"])[0]; return {"scans": kget(u, "traces", []), "cursor": kget(u, "cur", {})}
 def adm_probe(h, s, b, qs):   # asks the real Tumblr API what it will give us, and shows the raw numbers
@@ -816,7 +895,7 @@ ROUTES = {("GET", "/api/me"): me, ("POST", "/api/signup"): signup, ("POST", "/ap
           ("GET", "/api/admin/overview"): adm_overview, ("POST", "/api/admin/user"): adm_user, ("POST", "/api/admin/seed"): adm_seed,
           ("GET", "/api/admin/keys"): adm_keys, ("GET", "/api/admin/trace"): adm_trace, ("POST", "/api/admin/probe"): adm_probe,
           ("GET", "/api/admin/rules"): adm_rules, ("PUT", "/api/admin/rules"): adm_rules_put,
-          ("GET", "/api/admin/feedback"): adm_feedback, ("PUT", "/api/admin/refs"): adm_refs_put, ("POST", "/api/admin/improve"): adm_improve,
+          ("GET", "/api/admin/feedback"): adm_feedback, ("PUT", "/api/admin/refs"): adm_refs_put, ("POST", "/api/admin/improve"): adm_improve, ("GET", "/api/admin/export-train"): adm_export_train, ("POST", "/api/admin/clear-feedback"): adm_clear_feedback,
           ("POST", "/api/admin/newkey"): adm_newkey, ("POST", "/api/admin/keytoggle"): adm_keytoggle}
 PUBLIC = {"me", "signup", "login", "owner", "logout"}
 
