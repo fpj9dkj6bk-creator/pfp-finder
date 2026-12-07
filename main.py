@@ -257,37 +257,32 @@ def items_from_posts(posts, lane):
     return out
 def sources(u, cur, j):
     """Stem model – live expansion during a scan.
-    Seeds: hardcoded priority blogs + following list + recent likes + owner-configured seed blogs.
-    Expansion only happens for blogs that already produced a KEEPER
-    (scan_run pushes those into j['expand']). No random-account drift.
-    Higher limits so it can keep stemming deeper in one run.
+    Seeds: priority blogs + following + likes origins + owner seeds.
+    Every scan randomizes order so two users never get the same sequence.
+    Expansion only from blogs that produced a KEEPER (no random drift).
     """
-    MAX_BLOGS = int(kget("_cfg", "max_blogs", 120) or 120)
-    MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 4) or 4)
-    MAX_TOTAL_PAGES = int(kget("_cfg", "max_total_pages", 180) or 180)
+    MAX_BLOGS = int(kget("_cfg", "max_blogs", 100) or 100)
+    MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 3) or 3)
+    MAX_TOTAL_PAGES = int(kget("_cfg", "max_total_pages", 150) or 150)
 
-    # Priority seeds the owner asked for (always included)
-    PRIORITY = ["irrrronfi4", "pukinguts", "01craner"]
+    PRIORITY = ["irrrronfi4", "pukinguts", "01craner", "iamfetish6666666", "caughtmasterdebating"]
 
     visited = set(cur.get("visited", []))
     queue = list(cur.get("queue", []))
     boff = cur.setdefault("boff", {})
     j.setdefault("expand", [])
 
-    # Force a fresh seed list if the queue is empty (common cause of the 0-pages log)
+    # Rebuild seed list whenever queue is empty (fixes 0-pages + enables shuffle every scan)
     if not queue:
         seeds = []
-        # 1. Hardcoded priority blogs first
         for s in PRIORITY:
             s = s.lower().strip().replace(".tumblr.com", "")
             if s and s not in seeds:
                 seeds.append(s)
-        # 2. Owner-configured seeds
         for s in kget("_cfg", "seeds", []) or []:
             s = str(s).lower().strip().replace(".tumblr.com", "")
             if s and s not in seeds:
                 seeds.append(s)
-        # 3. Following list
         try:
             following = list_following()
             j["log"].append(f"following {len(following)} blogs")
@@ -297,7 +292,6 @@ def sources(u, cur, j):
                     seeds.append(n)
         except Exception as e:
             j["log"].append(f"following failed: {e}")
-        # 4. Origins from recent likes + yield the like posts themselves
         try:
             liked = list_likes(max_pages=12)
             j["log"].append(f"likes: {len(liked)} photo posts")
@@ -311,25 +305,23 @@ def sources(u, cur, j):
         except Exception as e:
             j["log"].append(f"likes failed: {e}")
 
-        # Priority blogs stay at the front so they are walked first
-        priority_front = [s for s in PRIORITY if s in seeds]
-        rest = [s for s in seeds if s not in priority_front]
-        random.shuffle(rest)
-        queue = priority_front + rest
-        queue = queue[:MAX_BLOGS * 3]   # allow a larger starting pool
-        j["log"].append(f"stem seeds: {len(queue)} blogs (priority first: {priority_front})")
+        # Full shuffle every time so scans (and different users) diverge immediately
+        random.shuffle(seeds)
+        queue = seeds[:MAX_BLOGS * 3]
+        j["log"].append(f"stem seeds: {len(queue)} blogs (shuffled)")
         cur["queue"] = queue
         cur["visited"] = list(visited)
         if not queue:
-            j["log"].append("WARNING: seed list is still empty after following + likes + priority blogs")
+            j["log"].append("WARNING: seed list empty after following + likes + priority")
 
     pages_done = 0
     while len(visited) < MAX_BLOGS and pages_done < MAX_TOTAL_PAGES:
-        # Pull any blogs that produced keepers (filled by scan_run)
         while j.get("expand"):
             origin = j["expand"].pop(0)
             if origin and origin not in visited and origin not in queue:
-                queue.insert(0, origin)   # keepers go to the front so the stem stays focused
+                # insert at a random early position so stem stays productive but order stays mixed
+                pos = random.randint(0, min(5, len(queue)))
+                queue.insert(pos, origin)
                 j["log"].append(f"stem keep → {origin}")
 
         if not queue:
@@ -391,14 +383,17 @@ STYLE = (
     "The owner collects profile pictures with a very specific dark, staged-horror look. "
     "KEEP only when ALL of these are true: (1) a person is the clear main subject, (2) the image feels low-quality / grainy / compressed / flash or webcam or VHS / early-internet, "
     "NOT clean studio photography, (3) the mood is unsettling, macabre, captivity, or staged violence as aesthetic — examples the owner likes: "
-    "gun or blade held as a prop against a neck or face, blood on skin boots or floor, latex or leather hoods masks gags collars rope, "
+    "gun or blade held as a prop against a neck or face, blood on skin boots or floor, latex or leather hoods masks gags collars rope used sparingly, "
     "kissing or close to a skull, pale or corpse-like makeup, distorted or partly hidden faces, dark outdoor night shots with weapons as props, "
     "soft pastel-with-rope or cigarette stills that still feel wrong or captive. "
     "Low quality, grain, blur and heavy compression are GOOD. "
+    "STRICT BONDAGE RULE: reject images that are primarily bondage / restraint focused (full body rope bondage, elaborate shibari, hogtie, heavy chains as the main subject, "
+    "or multiple restraint devices dominating the frame). Occasional light collar, gag, or single rope is acceptable only if the overall mood is still horror/captivity and not pure fetish bondage. "
+    "If the picture is mostly about the restraints themselves rather than the person + horror mood, verdict offstyle. "
     "DO NOT KEEP: (object) no person as main subject, pure objects rooms animals food; "
     "(text) memes screenshots quotes heavy text; "
     "(polished) sharp bright professional fashion or studio shots even if dark clothing; "
-    "(offstyle) normal selfies, smiling portraits, bright casual photos, crowds, or anything that lacks the staged-horror / captivity mood. "
+    "(offstyle) normal selfies, smiling portraits, bright casual photos, crowds, pure bondage/fetish restraint sets, or anything that lacks the staged-horror / captivity mood. "
     "When unsure, prefer reject (offstyle) over keep."
 )
 SCHEMA = (
@@ -414,7 +409,7 @@ SCHEMA = (
     'minor = person could plausibly be under 18 — if true you MUST set verdict offstyle or skip.'
 )
 THRESHOLD = int(env("THRESHOLD", "70"))
-GROUP = 8
+GROUP = 10
 def feedback_blurb():
     """Short text from recent owner corrections + reference notes, injected into the prompt."""
     fb = kget("_cfg", "feedback", [])[-30:]
@@ -589,7 +584,10 @@ def scan_run(u, n, blocker):
                 if (blocker and (fp in seen_set or meta["rk"] in seen_set or meta["old"] in seen_set)) or fp in got or meta["rk"] in got:
                     j["dupes"] += 1; trace(meta, fp, "seen"); continue
                 got.add(fp); got.add(meta["rk"]); chunk.append((fp, url)); metas[fp] = meta
-            chunk = chunk[:max(0, 2 * n - j["scanned"] - j["failed"])]
+            need = max(0, n - j["done"])
+            # tighter near the end so we land closer to the requested count
+            room = max(need * 2 + 4, 8) if need > 0 else 0
+            chunk = chunk[:max(0, min(room, 2 * n - j["scanned"] - j["failed"]))]
             st["new"] += len(chunk); j["last_new"] = len(chunk)
             if chunk:
                 res, hv, like = classify_chunk(chunk, metas, hashes, blocker)
@@ -604,12 +602,18 @@ def scan_run(u, n, blocker):
                     if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); trace(meta, fp, "filtered:" + why); continue
                     for k in ("verdict", "minor"): r.pop(k, None)
                     r.update(id=fp, gif=is_gif(url), pid=meta.get("pid", ""), blog=meta.get("blog", "")); j["items"].append(r); j["done"] += 1; st["kept"] += 1; trace(meta, fp, "kept")
-                    # only expand stem to blogs that produced a keeper
+                    # only expand from strong keepers (high fit) and cap new blogs per scan
+                    # this stops the stem from flooding into random low-quality object accounts
                     origin = (meta.get("origin") or meta.get("blog") or "").lower().strip()
-                    if origin: j.setdefault("expand", []).append(origin)
+                    fit = r.get("fit") or 0
+                    if origin and fit >= 75:
+                        exp_n = j.setdefault("expand_count", 0)
+                        if exp_n < 20:
+                            j.setdefault("expand", []).append(origin)
+                            j["expand_count"] = exp_n + 1
             if _daily[0] > t0: j["note"] = "Google's daily free limit is used up. Try again tomorrow."; broke = True; break
             if j["failed"] >= 16 and j["failed"] > j["scanned"]: j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; broke = True; break
-            if j["done"] >= n or j["scanned"] + j["failed"] >= 2 * n or j["pages"] >= 180: broke = True; break
+            if j["done"] >= n or j["scanned"] + j["failed"] >= 2 * n or j["pages"] >= 150: broke = True; break
     except urllib.error.HTTPError as e:
         err = ("Tumblr said no. Check the four Tumblr keys in Render." if e.code in (401, 403) else
                "Tumblr rate limit reached. Try again in a few minutes." if e.code == 429 else f"Couldn't read your feed (error {e.code}).")
