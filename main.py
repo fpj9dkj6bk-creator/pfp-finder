@@ -257,64 +257,88 @@ def items_from_posts(posts, lane):
     return out
 def sources(u, cur, j):
     """Stem model – live expansion during a scan.
-    Seeds: following list + recent likes + owner-configured seed blogs.
+    Seeds: hardcoded priority blogs + following list + recent likes + owner-configured seed blogs.
     Expansion only happens for blogs that already produced a KEEPER
     (scan_run pushes those into j['expand']). No random-account drift.
+    Higher limits so it can keep stemming deeper in one run.
     """
-    MAX_BLOGS = int(kget("_cfg", "max_blogs", 40) or 40)
-    MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 2) or 2)
-    MAX_TOTAL_PAGES = 60
+    MAX_BLOGS = int(kget("_cfg", "max_blogs", 120) or 120)
+    MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 4) or 4)
+    MAX_TOTAL_PAGES = int(kget("_cfg", "max_total_pages", 180) or 180)
+
+    # Priority seeds the owner asked for (always included)
+    PRIORITY = ["irrrronfi4", "pukinguts", "01craner"]
 
     visited = set(cur.get("visited", []))
     queue = list(cur.get("queue", []))
     boff = cur.setdefault("boff", {})
     j.setdefault("expand", [])
 
-    # build initial seeds (only once per scan)
-    if not queue and not visited:
+    # Force a fresh seed list if the queue is empty (common cause of the 0-pages log)
+    if not queue:
         seeds = []
+        # 1. Hardcoded priority blogs first
+        for s in PRIORITY:
+            s = s.lower().strip().replace(".tumblr.com", "")
+            if s and s not in seeds:
+                seeds.append(s)
+        # 2. Owner-configured seeds
         for s in kget("_cfg", "seeds", []) or []:
             s = str(s).lower().strip().replace(".tumblr.com", "")
-            if s and s not in seeds: seeds.append(s)
+            if s and s not in seeds:
+                seeds.append(s)
+        # 3. Following list
         try:
             following = list_following()
             j["log"].append(f"following {len(following)} blogs")
             for n in following:
                 n = n.lower()
-                if n and n not in seeds: seeds.append(n)
+                if n and n not in seeds:
+                    seeds.append(n)
         except Exception as e:
             j["log"].append(f"following failed: {e}")
+        # 4. Origins from recent likes + yield the like posts themselves
         try:
-            liked = list_likes(max_pages=10)
+            liked = list_likes(max_pages=12)
             j["log"].append(f"likes: {len(liked)} photo posts")
             for po in liked:
                 origin = root_blog(po)
-                if origin and origin not in seeds: seeds.append(origin)
+                if origin and origin not in seeds:
+                    seeds.append(origin)
                 items = items_from_posts([po], "likes")
-                if items: yield "likes", items
+                if items:
+                    yield "likes", items
         except Exception as e:
             j["log"].append(f"likes failed: {e}")
 
-        random.shuffle(seeds)
-        queue = seeds[:MAX_BLOGS * 2]
-        j["log"].append(f"stem seeds: {len(queue)} blogs")
+        # Priority blogs stay at the front so they are walked first
+        priority_front = [s for s in PRIORITY if s in seeds]
+        rest = [s for s in seeds if s not in priority_front]
+        random.shuffle(rest)
+        queue = priority_front + rest
+        queue = queue[:MAX_BLOGS * 3]   # allow a larger starting pool
+        j["log"].append(f"stem seeds: {len(queue)} blogs (priority first: {priority_front})")
         cur["queue"] = queue
         cur["visited"] = list(visited)
+        if not queue:
+            j["log"].append("WARNING: seed list is still empty after following + likes + priority blogs")
 
     pages_done = 0
     while len(visited) < MAX_BLOGS and pages_done < MAX_TOTAL_PAGES:
-        # pull any blogs that produced keepers (filled by scan_run)
+        # Pull any blogs that produced keepers (filled by scan_run)
         while j.get("expand"):
             origin = j["expand"].pop(0)
             if origin and origin not in visited and origin not in queue:
-                queue.append(origin)
+                queue.insert(0, origin)   # keepers go to the front so the stem stays focused
                 j["log"].append(f"stem keep → {origin}")
 
         if not queue:
+            j["log"].append("queue empty — stopping stem")
             break
 
         name = queue.pop(0)
-        if not name or name in visited: continue
+        if not name or name in visited:
+            continue
         visited.add(name)
         cur["visited"] = list(visited)
         cur["queue"] = queue
@@ -327,7 +351,8 @@ def sources(u, cur, j):
                     {"limit": 20, "offset": off, "reblog_info": "true"}
                 ).get("posts", [])
             except urllib.error.HTTPError as e:
-                if e.code == 429: raise
+                if e.code == 429:
+                    raise
                 j["log"].append(f"blog {name}: error {e.code}")
                 posts = []
             if not posts:
@@ -343,7 +368,6 @@ def sources(u, cur, j):
             if items:
                 yield "stem", items
 
-            # no more auto-expand from every post — only from keepers via j['expand']
             if pages_done >= MAX_TOTAL_PAGES:
                 break
 
@@ -585,7 +609,7 @@ def scan_run(u, n, blocker):
                     if origin: j.setdefault("expand", []).append(origin)
             if _daily[0] > t0: j["note"] = "Google's daily free limit is used up. Try again tomorrow."; broke = True; break
             if j["failed"] >= 16 and j["failed"] > j["scanned"]: j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; broke = True; break
-            if j["done"] >= n or j["scanned"] + j["failed"] >= 2 * n or j["pages"] >= 60: broke = True; break
+            if j["done"] >= n or j["scanned"] + j["failed"] >= 2 * n or j["pages"] >= 180: broke = True; break
     except urllib.error.HTTPError as e:
         err = ("Tumblr said no. Check the four Tumblr keys in Render." if e.code in (401, 403) else
                "Tumblr rate limit reached. Try again in a few minutes." if e.code == 429 else f"Couldn't read your feed (error {e.code}).")
