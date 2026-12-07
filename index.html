@@ -229,9 +229,12 @@ input[type=color]{width:46px;height:34px;border:1px solid var(--line);border-rad
 <main>
 <section class="view on" id="feed">
   <h1>Feed</h1>
-  <p class="sub">Each refresh finds up to 100 pictures in your style. The AI filters out the rest and sorts the keepers into categories.</p>
+  <p class="sub">Each refresh finds the number of pictures you set (1–100). The AI filters out the rest and sorts the keepers into categories.</p>
   <div class="lbl" style="margin-top:0">Good images per refresh</div>
-  <div class="chips" id="nsel"><button class="chip" aria-pressed="false">25</button><button class="chip" aria-pressed="false">50</button><button class="chip" aria-pressed="true">100</button></div>
+  <div class="field" style="max-width:200px;margin-bottom:12px">
+    <input type="number" id="scanN" min="1" max="100" value="25" step="1" aria-label="Number of good images" style="width:100%;padding:11px 14px;border-radius:99px;border:1px solid var(--line);background:var(--raise);text-align:center;font-weight:700">
+  </div>
+  <p class="empty" style="min-height:0;margin:-4px 0 12px;font-size:13px">Type any number from 1–100</p>
   <div class="bar"><button class="btn main" id="find">Scan feed</button><span class="pill"><i class="dot"></i>2 sources</span></div>
   <div class="scan" id="scan"><div class="prog"><i id="sp"></i></div></div>
   <p class="empty" id="st">Tap Scan feed to start.</p>
@@ -814,7 +817,7 @@ async function poll(){let d;try{d=await api('scan')}catch(e){return fin(e.messag
   items=d.items;dupes=d.dupes;skipInfo=d;setSeen(d.seen);engineNote(d);report(d);showLog(d);if(d.state!=='running'&&d.marked)mergeSeen(d.marked);if(d.state!=='running'&&d.cursor)saveCur(d.cursor);counts();$('#sp').style.width=(d.total?Math.min(d.done/d.total,1)*100:2)+'%';
   if(d.state==='running'){$('#st').textContent='Kept '+d.done+' of '+d.total+' · checked '+(d.scanned||0)+'…'+(d.failed?' · fails '+d.failed:'');setTimeout(poll,700)}else fin(d.state==='error'?d.error:'')}
 async function scan(){if(busy)return;busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#find').textContent='Scanning…';items=[];counts();$('#grid').innerHTML='';$('#scan').classList.add('on');$('#sp').style.width='2%';$('#st').textContent='Starting…';$('#scanLog').hidden=true;$('#rejBar').hidden=true;rejMode=false;rejSet.clear();syncRejBar();
-  try{await api('scan','POST',{n:scanN,blocker,seen:blocker?loadSeen():[],cursor:loadCur()});poll()}catch(e){fin(e.message)}}
+  try{scanN=readScanN();await api('scan','POST',{n:scanN,blocker,seen:blocker?loadSeen():[],cursor:loadCur()});poll()}catch(e){fin(e.message)}}
 function engineNote(d){$('#eng').textContent=!MOCK&&d.engine==='basic'?'No AI key is set, so nothing can be sorted. Add GEMINI_API_KEY in Render.':''}
 async function restore(){try{const d=await api('scan');setSeen(d.seen);engineNote(d);if(d.state==='running'){busy=true;$('#seg').classList.add('busy');$('#find').disabled=true;$('#scan').classList.add('on');poll()}else{items=d.items;dupes=d.dupes;skipInfo=d;report(d);showLog(d);counts();draw();$('#rejBar').hidden=!items.length}}catch(e){}}
 $('#find').onclick=scan;
@@ -836,7 +839,9 @@ $('#rejApply').onclick=async()=>{
   toast('Rejected '+ids.length+' · taught AI');
 };
 
-$$('#nsel .chip').forEach(b=>b.onclick=()=>{scanN=+b.textContent;$$('#nsel .chip').forEach(o=>o.setAttribute('aria-pressed',o===b))});
+function readScanN(){const el=$('#scanN');let v=parseInt(el&&el.value,10);if(!Number.isFinite(v)||v<1)v=25;if(v>100)v=100;if(el)el.value=v;return v}
+$('#scanN')&&($('#scanN').onchange=$('#scanN').oninput=()=>{scanN=readScanN()});
+scanN=readScanN();
 $$('#seg button').forEach(b=>b.onclick=()=>{cat=b.dataset.c;$$('#seg button').forEach(o=>o.setAttribute('aria-checked',o===b));draw()});
 $$('#tags .chip').forEach(b=>b.onclick=()=>{const t=b.dataset.tag;tagSel.has(t)?tagSel.delete(t):tagSel.add(t);b.setAttribute('aria-pressed',tagSel.has(t));$('#warn').classList.toggle('on',tagSel.has('blood'));counts();draw()});
 $$('[data-b]').forEach(b=>b.onclick=()=>{const k=b.dataset.b;batch[k]=!batch[k];b.setAttribute('aria-pressed',batch[k]);applyBatch()});
