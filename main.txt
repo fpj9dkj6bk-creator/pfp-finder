@@ -265,7 +265,7 @@ def sources(u, cur, j):
     MAX_PAGES_PER_BLOG = int(kget("_cfg", "pages_per_blog", 3) or 3)
     MAX_TOTAL_PAGES = int(kget("_cfg", "max_total_pages", 150) or 150)
 
-    PRIORITY = ["irrrronfi4", "pukinguts", "01craner"]
+    PRIORITY = ["irrrronfi4", "pukinguts", "01craner", "iamfetish6666666", "caughtmasterdebating"]
 
     visited = set(cur.get("visited", []))
     queue = list(cur.get("queue", []))
@@ -602,9 +602,15 @@ def scan_run(u, n, blocker):
                     if why: j["by"][why] += 1; j["rejected"].append({"id": fp, "why": why}); trace(meta, fp, "filtered:" + why); continue
                     for k in ("verdict", "minor"): r.pop(k, None)
                     r.update(id=fp, gif=is_gif(url), pid=meta.get("pid", ""), blog=meta.get("blog", "")); j["items"].append(r); j["done"] += 1; st["kept"] += 1; trace(meta, fp, "kept")
-                    # only expand stem to blogs that produced a keeper
+                    # only expand from strong keepers (high fit) and cap new blogs per scan
+                    # this stops the stem from flooding into random low-quality object accounts
                     origin = (meta.get("origin") or meta.get("blog") or "").lower().strip()
-                    if origin: j.setdefault("expand", []).append(origin)
+                    fit = r.get("fit") or 0
+                    if origin and fit >= 75:
+                        exp_n = j.setdefault("expand_count", 0)
+                        if exp_n < 20:
+                            j.setdefault("expand", []).append(origin)
+                            j["expand_count"] = exp_n + 1
             if _daily[0] > t0: j["note"] = "Google's daily free limit is used up. Try again tomorrow."; broke = True; break
             if j["failed"] >= 16 and j["failed"] > j["scanned"]: j["note"] = "Google's free limit was reached, so this is a partial result. Try again in a few minutes."; broke = True; break
             if j["done"] >= n or j["scanned"] + j["failed"] >= 2 * n or j["pages"] >= 150: broke = True; break
